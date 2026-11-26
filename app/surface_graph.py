@@ -997,6 +997,99 @@ def _piecewise_linear_axis_regions(
     return result if any(fit.kind == "cone" for fit, _ in result) else []
 
 
+def _blended_cone_regions(
+    data: MeshData, indices: np.ndarray, loops: list[np.ndarray],
+    tolerance: float, normal_tolerance_degrees: float, minimum_area: float,
+) -> list[tuple[_AnalyticFit, np.ndarray]]:
+    """Split a straight meridian and a round at their shared source ring."""
+    if len(loops) != 2 or any(len(loop) < 9 for loop in loops):
+        return []
+    precision = min(tolerance * 0.1, data.diagonal * 1e-6)
+    rim = loops[0][:-1]
+    origin = np.mean(rim, axis=0)
+    _, _, frame = np.linalg.svd(rim - origin, full_matrices=False)
+    axis = frame[-1]
+    # Fit a common axis to the first circular rim. Require both loops to be
+    # closed, planar circles about this axis before interpreting axial rows.
+    xy = (rim - origin) @ frame[:2].T
+    offsets = np.linalg.lstsq(
+        np.column_stack((2 * xy, np.ones(len(xy)))), np.sum(xy**2, axis=1), rcond=None,
+    )[0][:2]
+    origin += offsets @ frame[:2]
+    for loop in loops:
+        relative = loop - origin
+        radii = np.linalg.norm(relative @ frame[:2].T, axis=1)
+        if (np.linalg.norm(loop[0] - loop[-1]) > precision
+                or np.ptp(relative @ axis) > precision or np.ptp(radii) > precision):
+            return []
+    mesh = data.mesh
+    vertices, inverse = np.unique(mesh.faces[indices], return_inverse=True)
+    relative = mesh.vertices[vertices] - origin
+    heights = relative @ axis
+    planar = relative @ frame[:2].T
+    radii = np.linalg.norm(planar, axis=1)
+    angles = np.arctan2(planar[:, 1], planar[:, 0])
+    order = np.argsort(heights)
+    rows = np.split(order, np.flatnonzero(np.diff(heights[order]) > precision) + 1)
+    if len(rows) < 6:
+        return []
+    profile = np.empty((len(rows), 2))
+    labels = np.empty(len(vertices), dtype=int)
+    for number, row in enumerate(rows):
+        if len(row) < 8 or np.ptp(radii[row]) > precision or np.ptp(heights[row]) > precision:
+            return []
+        ordered_angles = np.sort(angles[row])
+        gaps = np.diff(np.r_[ordered_angles, ordered_angles[0] + math.tau])
+        if np.max(gaps) > math.radians(30):
+            return []
+        profile[number] = heights[row].mean(), radii[row].mean()
+        labels[row] = number
+    face_rows = labels[inverse.reshape(-1, 3)]
+    if np.any(np.ptp(face_rows, axis=1) != 1):
+        return []
+    for reverse in (False, True):
+        meridian = profile[::-1] if reverse else profile
+        line = meridian[1] - meridian[0]
+        delta = meridian - meridian[0]
+        errors = np.abs(delta[:, 0] * line[1] - delta[:, 1] * line[0])
+        departures = np.flatnonzero(errors > precision * np.linalg.norm(line))
+        if not len(departures):
+            continue
+        last = int(departures[0]) - 1
+        if last < 2 or len(rows) - last < 4:
+            continue
+        if reverse:
+            mask = face_rows.min(axis=1) >= len(rows) - 1 - last
+        else:
+            mask = face_rows.max(axis=1) <= last
+        straight, rounded = indices[mask], indices[~mask]
+        if min(mesh.area_faces[straight].sum(), mesh.area_faces[rounded].sum()) < minimum_area:
+            continue
+        cone = _fit_component(
+            data, straight, tolerance, normal_tolerance_degrees, allowed_kinds=("cone",),
+        )
+        if cone is None or cone.max_error > tolerance * 0.1:
+            continue
+        # The circle in the axial/radial plane fixes the torus's center and
+        # both radii, including when only its inner flank was tessellated.
+        arc = meridian[last:]
+        matrix = np.column_stack((2 * arc, np.ones(len(arc))))
+        params, _, rank, _ = np.linalg.lstsq(matrix, np.sum(arc**2, axis=1), rcond=None)
+        center_height, major_radius, constant = params
+        radius_squared = constant + center_height**2 + major_radius**2
+        if (rank != 3 or not 0 < radius_squared <= data.diagonal**2
+                or not 0 < major_radius <= 2 * data.diagonal):
+            continue
+        torus = _validated_torus_fit(
+            mesh.vertices[np.unique(mesh.faces[rounded])], mesh.triangles_center[rounded],
+            mesh.face_normals[rounded], origin + center_height * axis, axis,
+            major_radius, math.sqrt(radius_squared), tolerance, normal_tolerance_degrees,
+        )
+        if torus is not None and torus.max_error <= precision:
+            return [(cone, straight), (torus, rounded)]
+    return []
+
+
 def _coaxial_profile_regions(
     data: MeshData, face_indices: np.ndarray, axis: np.ndarray,
     distance_tolerance: float, normal_tolerance_degrees: float, minimum_area: float,
@@ -1972,6 +2065,17 @@ def _fit_torus(
     if best is None:
         return None
     _, center, axis, major_radius, minor_radius = best
+    return _validated_torus_fit(
+        points, face_centers, normals, center, axis, major_radius, minor_radius,
+        distance_tolerance, normal_tolerance_degrees,
+    )
+
+
+def _validated_torus_fit(
+    points: np.ndarray, face_centers: np.ndarray, normals: np.ndarray,
+    center: np.ndarray, axis: np.ndarray, major_radius: float, minor_radius: float,
+    distance_tolerance: float, normal_tolerance_degrees: float,
+) -> _AnalyticFit | None:
     if major_radius <= distance_tolerance or minor_radius <= distance_tolerance:
         return None
     errors = _torus_errors(
@@ -5117,6 +5221,24 @@ def detect_surface_graph(
             )
             recognized[fit.kind].append(patch)
         face_patch_ids[face_indices] = patch.patch_id
+
+    # A tangent cone and toroidal round can be one smooth component. Its
+    # original circular rims and tessellation rows survive until local peeling.
+    unresolved = []
+    for patch in freeform_patches:
+        pieces = _blended_cone_regions(
+            data, patch.face_indices, patch.boundary_loops, tolerance,
+            normal_tolerance_degrees, minimum_area,
+        )
+        if not pieces:
+            unresolved.append(patch)
+            continue
+        for fit, region in pieces:
+            counters[fit.kind] += 1
+            primitive = _make_analytic_patch(mesh, fit, region, counters[fit.kind])
+            recognized[fit.kind].append(primitive)
+            face_patch_ids[region] = primitive.patch_id
+    freeform_patches = unresolved
 
     base_cylinders = [
         patch
