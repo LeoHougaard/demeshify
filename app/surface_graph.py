@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from copy import copy
 from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import Literal, TypeAlias
@@ -4797,6 +4798,18 @@ def _build_adjacency(
     return result
 
 
+class _GraphMeshView:
+    """Retain mesh properties for one read-only recognition pass."""
+
+    def __init__(self, mesh: object):
+        self._mesh = mesh
+
+    def __getattr__(self, name: str):
+        value = getattr(self._mesh, name)
+        setattr(self, name, value)
+        return value
+
+
 def detect_surface_graph(
     data: MeshData,
     *,
@@ -4835,6 +4848,9 @@ def detect_surface_graph(
     )
     if isinstance(cache, dict) and cache_key in cache:
         return cache[cache_key]
+    mesh = _GraphMeshView(mesh)
+    data = copy(data)
+    data.mesh = mesh
     minimum_area = max(
         float(mesh.area) * minimum_area_ratio,
         data.diagonal**2 * 1e-7,
