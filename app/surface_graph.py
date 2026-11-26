@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 from copy import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from typing import Literal, TypeAlias
 
@@ -98,6 +98,7 @@ class ConicalPatch:
     rms_error: float
     max_error: float
     normal_error_degrees: float
+    shared_fillet_trim: bool = False
     kind: Literal["cone"] = field(default="cone", init=False)
 
 
@@ -4707,6 +4708,151 @@ def _rebalance_tangent_cylinder_torus_boundaries(
             face_patch_ids[moved_indices] = torus.patch_id
 
 
+def _fit_tangent_cone_fillet(
+    mesh: object, plane: PlanarPatch, rim: np.ndarray, torus: ToroidalPatch,
+    cylinders: list[CylindricalPatch], contact: np.ndarray, tolerance: float,
+    normal_tolerance: float, index: int, datum: CylindricalPatch,
+) -> tuple[ConicalPatch, ToroidalPatch] | None:
+    """Solve a circular fillet tangent to a plane and a straight conical meridian."""
+    limit = tolerance * 0.1
+    # A cylinder at the opposite end of the flank provides the complete axis
+    # line. Its circular intersection with the cone can then be trimmed exactly.
+    if (len(rim) < 6 or datum.max_error > limit
+            or np.linalg.norm(np.cross(datum.axis, plane.normal)) > 1e-10):
+        return None
+    axis = datum.axis
+    origin = datum.origin + axis * ((plane.origin - datum.origin) @ axis)
+    if (torus.center - origin) @ axis < 0:
+        axis = -axis
+    if np.max(np.abs((rim - origin) @ axis)) > limit:
+        return None
+
+    def meridian(points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        relative = points - origin
+        h = relative @ axis
+        return h, np.linalg.norm(relative - h[:, None] * axis, axis=1)
+
+    _, rim_radii = meridian(rim)
+    major = float(rim_radii.mean())
+    if np.max(np.abs(rim_radii - major)) > limit:
+        return None
+    faces = np.concatenate([patch.face_indices for patch in cylinders])
+    heights, radii = meridian(mesh.vertices[np.unique(mesh.faces[faces])])
+    if 1 + np.count_nonzero(np.diff(np.sort(heights)) > limit) < 3:
+        return None
+    slope, intercept = np.polyfit(heights, radii, 1)
+    angle = math.atan(abs(slope))
+    if not math.radians(0.5) <= angle <= math.radians(87):
+        return None
+    rms, maximum = _fit_statistics(radii - (slope * heights + intercept))
+    if maximum > limit or any(maximum >= patch.max_error for patch in cylinders):
+        return None
+    if np.min(slope * heights + intercept) <= tolerance:
+        return None
+    # In (height, radius) the circle center is (minor, major).
+    # Its signed distance to the cone line must also equal the minor radius.
+    signed_length = math.copysign(math.hypot(1, slope), major - intercept)
+    minor = (major - intercept) / (slope + signed_length)
+    if not tolerance < minor < major:
+        return None
+    contact_h = minor + minor * slope / signed_length
+    contact_r = major - minor / signed_length
+    h, r = meridian(contact)
+    if np.max(np.hypot(h - contact_h, r - contact_r)) > limit:
+        return None
+
+    center = origin + minor * axis
+    torus_rms, torus_max = _fit_statistics(_torus_errors(
+        mesh.vertices[torus.vertex_indices], center, axis, major, minor,
+    ))
+    if torus_max > limit:
+        return None
+    h, r = meridian(mesh.triangles_center[faces])
+    radial = mesh.triangles_center[faces] - origin - h[:, None] * axis
+    cone_normals = (radial / np.maximum(r[:, None], 1e-15) - slope * axis) / math.hypot(1, slope)
+    cone_error = _normal_error_degrees(mesh.face_normals[faces], cone_normals)
+    h, r = meridian(mesh.triangles_center[torus.face_indices])
+    radial = mesh.triangles_center[torus.face_indices] - origin - h[:, None] * axis
+    tube = radial * (1 - major / np.maximum(r[:, None], 1e-15)) + (h - minor)[:, None] * axis
+    tube /= np.maximum(np.linalg.norm(tube, axis=1)[:, None], 1e-15)
+    torus_error = _normal_error_degrees(mesh.face_normals[torus.face_indices], tube)
+    if max(cone_error, torus_error) > normal_tolerance:
+        return None
+    apex_h = -intercept / slope
+    fit = _AnalyticFit("cone", {
+        "axis": axis, "apex": origin + apex_h * axis, "semi_angle": angle,
+        "start": heights.min() - apex_h, "end": heights.max() - apex_h,
+    }, rms, maximum, cone_error, 0.0)
+    cone = _make_analytic_patch(mesh, fit, faces, index)
+    cone.shared_fillet_trim = True
+    return cone, replace(torus, center=center, axis=axis, major_radius=major,
+                         minor_radius=minor, rms_error=torus_rms, max_error=torus_max,
+                         normal_error_degrees=torus_error)
+
+
+def _recover_tangent_cone_fillets(
+    mesh: object, graph: SurfaceGraph, tolerance: float, normal_tolerance: float,
+) -> None:
+    if not graph.toroidal_patches or not graph.cylindrical_patches:
+        return
+    # Only actual shared mesh edges can establish tangency. Proximity matches
+    # used later in B-rep sewing need not describe the same trimmed boundary.
+    borders = {patch.patch_id: {} for patch in graph.toroidal_patches}
+    cylinder_ids = {patch.patch_id for patch in graph.cylindrical_patches}
+    cylinder_neighbors: dict[str, set[str]] = {}
+    owners = graph.face_patch_ids[mesh.face_adjacency]
+    boundary = owners[:, 0] != owners[:, 1]
+    for (a, b), edge in zip(owners[boundary], mesh.face_adjacency_edges[boundary], strict=True):
+        if a in cylinder_ids and b in cylinder_ids:
+            cylinder_neighbors.setdefault(a, set()).add(b)
+            cylinder_neighbors.setdefault(b, set()).add(a)
+        if a in borders:
+            borders[a].setdefault(b, []).append(edge)
+        if b in borders:
+            borders[b].setdefault(a, []).append(edge)
+
+    by_id = {patch.patch_id: patch for patch in graph.patches}
+    next_cone = max((int(p.patch_id.split("-")[-1]) for p in graph.conical_patches), default=0) + 1
+    replaced_ids: set[str] = set()
+    for i, torus in enumerate(graph.toroidal_patches):
+        planes, cylinders, contact = [], [], []
+        for patch_id, edges in borders[torus.patch_id].items():
+            other = by_id.get(patch_id)
+            if isinstance(other, PlanarPatch):
+                if abs(other.normal @ torus.axis) > math.cos(math.radians(0.5)):
+                    planes.append((other, mesh.vertices[np.unique(edges)]))
+            elif isinstance(other, CylindricalPatch):
+                cylinders.append(other)
+                contact.append(mesh.vertices[np.unique(edges)])
+        if len(planes) != 1 or not cylinders or any(c.patch_id in replaced_ids for c in cylinders):
+            continue
+        plane, rim = planes[0]
+        # All flank fragments must terminate at the same cylindrical datum.
+        common = set.intersection(*(cylinder_neighbors.get(p.patch_id, set()) for p in cylinders))
+        datums = [by_id[k] for k in common - replaced_ids
+                  if abs(by_id[k].axis @ plane.normal) > math.cos(math.radians(0.5))]
+        if len(datums) != 1:
+            continue
+        proposal = _fit_tangent_cone_fillet(
+            mesh, plane, rim, torus, cylinders, np.vstack(contact),
+            tolerance, normal_tolerance, next_cone, datums[0],
+        )
+        if proposal is None:
+            continue
+        cone, refined = proposal
+        if len(cone.boundary_loops) != 1:
+            continue
+        graph.toroidal_patches[i] = refined
+        graph.conical_patches.append(cone)
+        graph.face_patch_ids[cone.face_indices] = cone.patch_id
+        replaced_ids.update(c.patch_id for c in cylinders)
+        next_cone += 1
+    if replaced_ids:
+        graph.cylindrical_patches = [
+            p for p in graph.cylindrical_patches if p.patch_id not in replaced_ids
+        ]
+
+
 def _build_adjacency(
     mesh: object,
     face_patch_ids: np.ndarray,
@@ -4839,7 +4985,7 @@ def detect_surface_graph(
     )
     cache = getattr(data, "section_cache", None)
     cache_key = (
-        "surface-graph-v60:"
+        "surface-graph-v61:"
         f"{tolerance:.12g}:"
         f"{normal_tolerance_degrees:.8g}:"
         f"{smooth_angle_degrees:.8g}:"
@@ -6400,6 +6546,7 @@ def detect_surface_graph(
         freeform_patches=freeform_patches,
         face_patch_ids=face_patch_ids,
     )
+    _recover_tangent_cone_fillets(mesh, graph, tolerance, normal_tolerance_degrees)
     graph.adjacency = _build_adjacency(
         mesh,
         face_patch_ids,

@@ -2180,7 +2180,9 @@ def _analytic_face(
     mesh: object,
     tolerance: float,
 ) -> TopoDS_Face | None:
-    if isinstance(model.patch, ConicalPatch):
+    # The joint cone/fillet fit validates the shared circular contact on the
+    # source mesh. Preserve that trim instead of rebuilding it as UV chords.
+    if isinstance(model.patch, ConicalPatch) and not model.patch.shared_fillet_trim:
         patch = model.patch
         points = np.asarray(mesh.vertices[patch.vertex_indices], dtype=float)
         if _angular_coverage(points, patch.apex, patch.axis) < math.radians(330):

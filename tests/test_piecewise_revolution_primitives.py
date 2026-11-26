@@ -245,3 +245,49 @@ def test_revolution_axis_jacobian_matches_centered_differences():
         graph._revolution_normal_jacobian(x, centers, normals, scale),
         numerical, atol=1e-8, rtol=1e-7,
     )
+
+
+@pytest.mark.parametrize("alteration", [
+    "none", "two_rings", "curved", "shifted_contact", "exact_cylinder", "offset_axis",
+])
+def test_cone_fillet_requires_matching_contact_and_a_straight_meridian(alteration):
+    # A circular meridian starts tangent to the datum plane and ends with
+    # slope 1/2. Trim one angular sector from the rotated source mesh.
+    angle = np.linspace(0., math.atan(2), 17)
+    profile = list(zip(0.5 * (1 - np.cos(angle)), 3 + 0.5 * np.sin(angle), strict=True))
+    h, radius = profile[-1]
+    offsets = [1.] if alteration == "two_rings" else [.5, 1.]
+    for offset in offsets:
+        bow = .025 if alteration == "curved" and offset == .5 else 0.
+        slope = 0. if alteration == "exact_cylinder" else .5
+        profile.append((h + offset, radius + slope * offset + bow))
+    data, revolution = revolved_source(profile)
+    mesh, axis = data.mesh, revolution.axis
+    # Each row has 48 segments. Use the first twelve in each row.
+    rows = np.arange(len(mesh.faces)).reshape(-1, 96)[:, :24]
+    blend_faces = rows[:16].flatten()
+    flank_faces = rows[16:].flatten()
+    torus = _make_analytic_patch(mesh, graph._AnalyticFit("torus", {
+        "center": .5 * axis, "axis": axis, "major_radius": 3., "minor_radius": .5,
+    }, 0., 0., 0., 0.), blend_faces, 1)
+    plane = SimpleNamespace(origin=np.zeros(3), normal=axis)
+    cylinder = SimpleNamespace(face_indices=flank_faces, max_error=.01)
+    rim = mesh.vertices[:13]
+    contact = mesh.vertices[48 * 16:48 * 16 + 13].copy()
+    if alteration == "shifted_contact":
+        contact += .01 * axis
+    datum = SimpleNamespace(axis=axis, origin=np.zeros(3), max_error=0.)
+    if alteration == "offset_axis":
+        datum.origin += np.cross(axis, [0.1, 0., 0.])
+    result = graph._fit_tangent_cone_fillet(
+        mesh, plane, rim, torus, [cylinder], contact, 1e-3, 5., 1, datum,
+    )
+    if alteration != "none":
+        assert result is None
+        return
+    cone, blend = result
+    assert cone.shared_fillet_trim and math.tan(cone.semi_angle) == pytest.approx(.5)
+    assert np.array_equal(cone.face_indices, flank_faces)
+    assert np.array_equal(blend.face_indices, blend_faces)
+    assert blend.minor_radius == pytest.approx(.5)
+    assert max(cone.max_error, blend.max_error) < 1e-10
