@@ -300,5 +300,12 @@ def mesh_warnings(data: MeshData) -> list[str]:
 
 def surface_samples(mesh: trimesh.Trimesh, count: int = 5000) -> np.ndarray:
     count = max(500, min(count, max(500, len(mesh.faces) * 3)))
-    points, _ = trimesh.sample.sample_surface(mesh, count, seed=42)
-    return np.asarray(points, dtype=np.float64)
+    # Match trimesh's seeded area sampling while gathering only selected faces.
+    random = np.random.default_rng(42)
+    cumulative_area = np.cumsum(mesh.area_faces)
+    indices = np.searchsorted(cumulative_area, random.random(count) * cumulative_area[-1])
+    corners = np.asarray(mesh.vertices)[mesh.faces[indices]]
+    lengths = random.random((count, 2, 1))
+    lengths[lengths.sum(axis=1).ravel() > 1.0] -= 1.0
+    offsets = (corners[:, 1:] - corners[:, :1]) * np.abs(lengths)
+    return offsets.sum(axis=1) + corners[:, 0]
