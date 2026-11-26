@@ -13,6 +13,7 @@ import numpy as np
 import trimesh
 from OCP.BRep import BRep_Builder, BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Curve
+from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
 from OCP.BRepBuilderAPI import (
     BRepBuilderAPI_Copy,
     BRepBuilderAPI_MakeEdge,
@@ -3843,6 +3844,8 @@ def build_faceted_brep(
     graph: SurfaceGraph | None = None,
     reason: str = "analytic reconstruction did not pass validation",
     visualization_faceted_patch_ids: list[str] | None = None,
+    *,
+    source_faces: list[TopoDS_Face] | None = None,
 ) -> SurfaceBRepResult:
     """Build an exact manifold B-rep carrier from a watertight source mesh.
 
@@ -3957,6 +3960,8 @@ def build_faceted_brep(
         raise ValueError("Source mesh topology produced an invalid faceted compound")
 
     retained_graph = graph or SurfaceGraph()
+    if source_faces is not None:
+        source_faces.extend(faces)
     counts = {
         "plane": len(retained_graph.planar_patches),
         "cylinder": len(retained_graph.cylindrical_patches),
@@ -3988,6 +3993,126 @@ def build_faceted_brep(
         faceted_face_count=len(faces),
         faceted_patch_ids=list(visualization_faceted_patch_ids or []),
         source_mesh_fallback=True,
+    )
+
+
+def _supported_bore_tool(
+    patch: CylindricalPatch, mesh: trimesh.Trimesh, tolerance: float,
+) -> cq.Solid | None:
+    """Bound the cut by two complete, ordered rims of an inward-facing wall."""
+    if len(patch.boundary_loops) != 2 or patch.max_error > tolerance:
+        return None
+    # The two rims also support the axis. Their common plane normal avoids
+    # skewing the tool's ends across flat shoulders on float32 input.
+    rings = [loop[:-1] for loop in patch.boundary_loops]
+    centered = np.vstack([ring - ring.mean(axis=0) for ring in rings])
+    axis = np.linalg.svd(centered, full_matrices=False)[2][-1]
+    radius = patch.radius
+    centers = mesh.triangles_center[patch.face_indices] - patch.origin
+    radial = centers - np.outer(centers @ axis, axis)
+    if np.any(np.einsum("ij,ij->i", radial, mesh.face_normals[patch.face_indices]) >= 0):
+        return None
+    x, y = _plane_basis(axis)
+    heights = []
+    wall_points = mesh.vertices[patch.vertex_indices] - patch.origin
+    wall_heights = wall_points @ axis
+    for loop in patch.boundary_loops:
+        points = loop - patch.origin
+        levels = points @ axis
+        if np.linalg.norm(loop[-1] - loop[0]) > tolerance or np.ptp(levels) > tolerance:
+            return None
+        angles = np.unwrap(np.arctan2(points @ y, points @ x))
+        turns = np.diff(angles)
+        sagitta = radius * (1 - np.cos(np.max(abs(turns)) / 2))
+        if (abs(abs(angles[-1] - angles[0]) - 2 * math.pi) > 1e-6
+                or np.any(turns * (angles[-1] - angles[0]) < -1e-8)
+                or sagitta > radius * 0.01):
+            return None
+        level = float(np.mean(levels))
+        sign = 1 if level > np.mean(wall_heights) else -1
+        rim = patch.vertex_indices[abs(wall_heights - level) <= tolerance]
+        neighbors = np.flatnonzero(np.isin(mesh.faces, rim).sum(axis=1) >= 2)
+        neighbors = np.setdiff1d(neighbors, patch.face_indices)
+        end = float(levels.max() if sign > 0 else levels.min())
+        # At an opening, let the tool run out into the empty side of the
+        # shoulder or chamfer. A cutter cap coincident with an entire
+        # triangulated end plane can split the solid at radial fan edges.
+        if len(neighbors):
+            outward = float(np.min(sign * (mesh.face_normals[neighbors] @ axis)))
+            if outward > 0.1:
+                end += sign * (sagitta + tolerance * 4) / outward
+        heights.append(end)
+    low, high = min(heights), max(heights)
+    if high - low <= tolerance:
+        return None
+    # Clear the source wall's vertices as well as the inscribed chords. A
+    # coincident cutter grazing individual STL nodes leaves zero-width edges.
+    radial_distances = np.linalg.norm(wall_points - np.outer(wall_heights, axis), axis=1)
+    if np.max(abs(radial_distances - radius)) > tolerance:
+        return None
+    cut_radius = float(np.max(radial_distances)) + tolerance
+    return cq.Solid.makeCylinder(
+        cut_radius, high - low, cq.Vector(*(patch.origin + low * axis)), cq.Vector(*axis),
+    )
+
+
+def build_bore_topology_brep(data: MeshData, graph: SurfaceGraph) -> SurfaceBRepResult | None:
+    """Replace supported faceted bore walls after a fitted shell fails closure."""
+    mesh = data.mesh
+    # Dense failures use the bounded, simplified carrier recovery.
+    if (not graph.cylindrical_patches or len(mesh.faces) > 20_000 or mesh.body_count != 1
+            or not mesh.is_watertight or not mesh.is_winding_consistent):
+        return None
+    tolerance = max(data.diagonal * 1e-6, 1e-6)
+    tools = []
+    bores = []
+    for patch in graph.cylindrical_patches:
+        tool = _supported_bore_tool(patch, mesh, min(tolerance, patch.radius * 1e-4))
+        if tool is not None:
+            bores.append(patch)
+            tools.append(tool)
+    if not tools:
+        return None
+    source_faces = []
+    carrier = build_faceted_brep(data, graph, source_faces=source_faces)
+    cutter = cq.Compound.makeCompound(tools)
+    operation = BRepAlgoAPI_Cut(carrier.shape.wrapped, cutter.wrapped)
+    if not operation.IsDone():
+        return None
+    # Every bore wall must disappear. Reject cuts which reach a distinct
+    # feature, even if removing it would be invisible to sampled deviations.
+    walls = np.concatenate([p.face_indices for p in bores])
+    touching = np.any(np.isin(mesh.faces, np.unique(mesh.faces[walls])), axis=1)
+    if (not all(operation.IsDeleted(source_faces[i]) for i in walls)
+            or any(operation.IsDeleted(face) or not operation.Modified(face).IsEmpty()
+                   for i, face in enumerate(source_faces) if not touching[i])):
+        return None
+    merger = ShapeUpgrade_UnifySameDomain(operation.Shape(), True, True, False)
+    merger.SetLinearTolerance(carrier.sewing_tolerance)
+    merger.SetAngularTolerance(1e-8)
+    merger.Build()
+    shape = cq.Shape.cast(merger.Shape())
+    faces = shape.Faces()
+    if (not shape.isValid() or len(shape.Solids()) != 1 or len(shape.Shells()) != 1
+            or sum(face.geomType() == "CYLINDER" for face in faces) != len(bores)):
+        return None
+    vertices, edges = len(shape.Vertices()), len(shape.Edges())
+    # Planar and cylindrical faces have no degenerate pole edges. Include
+    # inner wires so the through-hole count survives union of coplanar faces.
+    if vertices - edges + sum(2 - len(f.Wires()) for f in faces) != mesh.euler_number:
+        return None
+    recovered = {p.patch_id for p in bores}
+    residual = [p.patch_id for p in graph.patches if p.patch_id not in recovered]
+    return SurfaceBRepResult(
+        shape=shape, graph=graph, surface_counts=carrier.surface_counts,
+        face_count=len(faces), solid_count=1, free_edge_count=0,
+        sewing_tolerance=tolerance, valid=True, closed=True,
+        topology_vertex_count=vertices, topology_edge_count=edges,
+        faceted_fallback=True, faceted_patch_count=len(residual),
+        faceted_face_count=len(faces) - len(bores),
+        faceted_patch_ids=residual,
+        warnings=[f"Recovered bore walls as editable cylinders ({len(bores)}). "
+                  "Other regions retain source facets."],
     )
 
 

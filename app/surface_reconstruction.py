@@ -19,6 +19,7 @@ from .schemas import ReconstructionReport, SurfaceBRepReport
 from .scoring import _local_samples, _point_mesh_distances, score_exported_shape
 from .storage import atomic_write_text
 from .surface_brep import (
+    build_bore_topology_brep,
     build_faceted_brep,
     build_planar_topology_brep,
     build_surface_brep,
@@ -102,11 +103,17 @@ def _reconstruct_surfaces_direct(
     update("surface_detection_start")
     result = build_surface_brep(data, update)
     threshold = _acceptance_threshold(data.diagonal)
-    # Preserve the fitted artifact even when it misses a downstream topology
-    # or geometry gate. Replacing it in-place with the source triangle carrier
-    # hid the actual reconstruction failure and made a faceted model appear to
-    # be a successful analytic result. Process-level crash/timeout recovery is
-    # still isolated below, but it is explicitly reported as best effort.
+    # An open freeform fit cannot pass verification or enter fine trimming.
+    # Avoid tessellating that failed face set when a supported bore can be
+    # retained on a closed source carrier. The same STEP gate still applies.
+    if not result.closed and result.graph.freeform_patches and result.graph.cylindrical_patches:
+        try:
+            hybrid = build_bore_topology_brep(data, result.graph)
+        except Exception:
+            hybrid = None
+        if hybrid is not None:
+            result = hybrid
+            update("surface_bore_topology_recovered")
     update("surface_export_start")
     export_surface_brep(
         result,
@@ -144,29 +151,35 @@ def _reconstruct_surfaces_direct(
             except Exception:
                 pass
 
-    if not passed and time.perf_counter() - started < 60:
-        # Independent fitted boundaries can lose the topology of a thin planar
-        # profile. Merge coplanar source faces instead, and adopt that candidate
-        # only after the same delivered-STEP checks used for every other model.
+    if not passed and not result.graph.freeform_patches:
+        # Give the ordinary fine trimming retry first chance on analytic
+        # models. Verify any source-topology repair on its own before adoption.
         with tempfile.TemporaryDirectory(
-            dir=stl_path.parent, prefix="planar-topology-",
+            dir=stl_path.parent, prefix="source-topology-",
         ) as temporary:
             working = Path(temporary)
             try:
-                planar = build_planar_topology_brep(data, result.graph)
-                if planar is not None:
-                    update("surface_planar_topology_verification_start")
+                repair = None
+                if time.perf_counter() - started < 60:
+                    repair = build_planar_topology_brep(data, result.graph)
+                if repair is None and not result.closed:
+                    repair = build_bore_topology_brep(data, result.graph)
+                if repair is not None:
+                    update("surface_bore_topology_verification_start" if repair.faceted_fallback
+                           else "surface_planar_topology_verification_start")
                     export_surface_brep(
-                        planar, working, data.source_path,
+                        repair, working, data.source_path,
                         source_unit_scale=data.report.unit_scale,
                     )
-                    planar_score = score_exported_shape(data, working, require_solid=False)
-                    if _passes_surface_gate(planar, planar_score, threshold):
+                    repair_score = score_exported_shape(data, working, require_solid=False)
+                    if (repair.valid and repair.closed and repair.free_edge_count == 0
+                            and passes_geometry_gate(repair_score, threshold)):
                         for name in (
                             "reconstruction.step", "reconstruction.stl", "surface_graph.json",
                         ):
                             shutil.copy2(working / name, stl_path.parent / name)
-                        result, score, passed = planar, planar_score, True
+                        result, score = repair, repair_score
+                        passed = _passes_surface_gate(result, score, threshold)
             except Exception:
                 pass
 
