@@ -66,6 +66,11 @@ def closest_points_on_mesh(p, v, f):
         raise ValueError("Closest point requires a nonempty mesh")
     centers = triangles.mean(axis=1)
     radii = np.maximum.reduce([np.linalg.norm(triangles[:, k] - centers, axis=1) for k in range(3)])
+    lower = triangles.min(axis=1)
+    upper = triangles.max(axis=1)
+    # Allow coordinate-scale roundoff when comparing a box bound to the
+    # projected distance, including on meshes translated far from the origin.
+    slack = 32 * np.finfo(float).eps * max(1., np.abs(triangles).max())
     # Seed each query with a real triangle. A face capable of improving
     # its distance has its center within best_distance + face_radius.
     tree = cKDTree(centers)
@@ -101,6 +106,13 @@ def closest_points_on_mesh(p, v, f):
                     for k in range(0, len(ids), _PAIR_BUDGET):
                         cand = ids[k : k + _PAIR_BUDGET]
                         q = rows[k : k + _PAIR_BUDGET]
+                        # The distance to the enclosing box is a lower bound.
+                        offsets = np.maximum(lower[cand] - points[q], points[q] - upper[cand])
+                        np.maximum(offsets, 0, out=offsets)
+                        keep = (cand != faces[q]) & (_dot(offsets, offsets) <= (distances[q] + slack) ** 2)
+                        if not keep.any():
+                            continue
+                        cand, q = cand[keep], q[keep]
                         d, w = _project(points[q], triangles[cand])
                         # Reduce repeated query indices before assigning.
                         first = np.r_[0, np.flatnonzero(np.diff(q)) + 1]
