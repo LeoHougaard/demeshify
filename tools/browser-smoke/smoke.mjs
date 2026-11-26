@@ -45,6 +45,8 @@ const violations = [];
 const transfers = [];
 const conversions = [];
 const minFaceReduction = Number(process.env.SMOKE_MIN_FACE_REDUCTION || 0);
+const minCylinders = Number(process.env.SMOKE_MIN_CYLINDERS || 0);
+assert.ok(Number.isInteger(minCylinders) && minCylinders >= 0, 'Expected a nonnegative cylinder count');
 assert.ok(minFaceReduction >= 0 && minFaceReduction < 1, 'Expected a minimum face reduction between 0 and 1');
 const assetCache = process.env.SMOKE_ASSET_CACHE;
 const assetTypes = { '.mjs': 'text/javascript', '.wasm': 'application/wasm', '.json': 'application/json' };
@@ -154,6 +156,12 @@ try {
   console.log(JSON.stringify(metrics));
   if (corpus.length) {
     const failures = JSON.parse(report).filter(result => !result.verified);
+    if (minCylinders) {
+      for (const result of JSON.parse(report)) {
+        assert.ok((result.faces?.CYLINDER || 0) >= minCylinders,
+          `${result.file} did not reopen with ${minCylinders} cylindrical faces`);
+      }
+    }
     if (minFaceReduction) {
       for (const record of JSON.parse(report)) {
         if (!record.verified) continue;

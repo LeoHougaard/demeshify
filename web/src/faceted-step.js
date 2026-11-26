@@ -1,6 +1,7 @@
 import { readStl } from './prism-profile.js';
 import { getKernel } from './prism-step.js';
 import { splitSeparatedBodies } from './mesh-bodies.js';
+import { findBores, recoverBores } from './faceted-bores.js';
 import { mergePlanar } from './merge-planar.js';
 
 const header = `ISO-10303-21;
@@ -64,7 +65,7 @@ function indexSolid(mesh) {
   return { points, triangles, normals, volume, area, edgeCount: edges.size };
 }
 
-function encodeSolid({ points, triangles, normals, volume }, entity, merge) {
+function encodeSolid({ points, triangles, normals, volume, area }, entity, merge, recognizeBores) {
   const pointIds = points.map(point => entity(`CARTESIAN_POINT('',${coords(point)})`));
   const regions = merge ? mergePlanar(points, triangles, normals)
     : triangles.map((triangle, i) => ({ loops: [triangle], normal: normals[i] }));
@@ -90,7 +91,8 @@ function encodeSolid({ points, triangles, normals, volume }, entity, merge) {
   });
   const shell = entity(`CLOSED_SHELL('',${refs(faces)})`);
   return {
-    solid: entity(`FACETED_BREP('',#${shell})`), faces: faces.length,
+    solid: entity(`FACETED_BREP('',#${shell})`), volume: Math.abs(volume), area, faces: faces.length,
+    bores: recognizeBores ? findBores(points, regions, Math.sign(volume)) : [],
     planar, boundaries: [...retainedEdges.values()],
   };
 }
@@ -102,7 +104,8 @@ function encodeSolids(solids, merge = false) {
     rows.push(`#${++last}=${value};\n`);
     return last;
   }
-  const bodies = solids.map(solid => encodeSolid(solid, entity, merge));
+  const recognizeBores = merge && solids.length === 1;
+  const bodies = solids.map(solid => encodeSolid(solid, entity, merge, recognizeBores));
   const representation = entity(`SHAPE_REPRESENTATION('',${refs(bodies.map(body => body.solid))},#12)`);
   entity(`SHAPE_DEFINITION_REPRESENTATION(#8,#${representation})`);
   rows.push('ENDSEC;\nEND-ISO-10303-21;\n');
@@ -120,7 +123,7 @@ function previewStl(mesh) {
   return bytes;
 }
 
-function recoverPlanes(kernel, { step, bodies }, original, maxFaces) {
+function recoverPlanes(kernel, { step, bodies }, original, maxFaces, mesh) {
   const merged = kernel.importStep(step);
   if (!kernel.isValid(merged) || kernel.subShapeCount(merged, 'solid') !== bodies.length
       || kernel.subShapeCount(merged, 'shell') !== bodies.length) return null;
@@ -130,6 +133,15 @@ function recoverPlanes(kernel, { step, bodies }, original, maxFaces) {
   const areaError = Math.abs(kernel.getSurfaceArea(merged) / original.area - 1);
   if (!Number.isFinite(volumeError + areaError) || volumeError > 0.001 || areaError > 1e-5) return null;
 
+  if (bodies.length === 1 && bodies[0].bores.length) {
+    try {
+      const curved = recoverBores(kernel, merged, bodies[0], mesh);
+      if (curved) return curved;
+    } catch {
+      // Keep the already verified planar solid when a bore cut fails.
+    }
+  }
+
   // The output uses the source boundary loops. The same tessellation can be used
   // for display, with only the retained STEP edges drawn over it.
   return { step, faceCount, volumeError, planarCount: bodies.reduce((sum, body) => sum + body.planar, 0),
@@ -137,7 +149,7 @@ function recoverPlanes(kernel, { step, bodies }, original, maxFaces) {
     stepEdges: bodies.flatMap(body => body.boundaries) };
 }
 
-export async function buildFaceted(job, started, reason) {
+export async function buildFaceted(job, started, reason, onReady) {
   if (job.bytes.byteLength > 4 * 1024 * 1024) return null;
   const mesh = readStl(job.bytes, job.units);
   const automatic = Boolean(reason) && job.mode !== 'faceted';
@@ -147,6 +159,7 @@ export async function buildFaceted(job, started, reason) {
   if (!solids || solids.some(solid => !solid)) return null;
   let encoded;
   const kernel = await getKernel();
+  onReady?.();
   const checkpoint = kernel.checkpoint();
   try {
     const count = solids.length;
@@ -161,7 +174,7 @@ export async function buildFaceted(job, started, reason) {
         const compact = encodeSolids(solids, true);
         if (compact.bodies.reduce((sum, body) => sum + body.faces, 0) < faces) {
           recovered = recoverPlanes(kernel, compact,
-            { volume, area: total('area') }, faces);
+            { volume, area: total('area') }, faces, mesh);
         }
       } catch {
         // Keep the verified source geometry if an optional recovery fails.
@@ -180,21 +193,30 @@ export async function buildFaceted(job, started, reason) {
       const areaError = Math.abs(kernel.getSurfaceArea(reopened) / total('area') - 1);
       if (!Number.isFinite(volumeError + areaError) || volumeError > 0.001 || areaError > 1e-5) return null;
     }
+    const cylinders = recovered?.cylinderCount ?? 0;
+    const recognized = (recovered?.planarCount ?? 0) + cylinders;
+    const counts = recovered ? { plane: recovered.planarCount } : {};
+    if (cylinders) counts.cylinder = cylinders;
+    const agreement = recovered?.agreement;
     const report = {
       id: job.id, engine: 'surface_brep', implementation: recovered ? 'hybrid' : 'faceted', status: 'best_effort',
       mesh: { file_name: job.filename, unit_scale: mesh.factor, watertight: true,
         triangle_count: faces },
       surface: { closed: true, solid_count: count, free_edge_count: 0, brep_face_count: recovered?.faceCount ?? faces,
-        recognized_surface_count: recovered?.planarCount ?? 0,
-        surface_counts: recovered ? { plane: recovered.planarCount } : {}, faceted_fallback: true,
-        source_mesh_fallback: true, fallback_geometry_verified: true,
-        faceted_face_count: recovered ? recovered.faceCount - recovered.planarCount : faces,
+        recognized_surface_count: recognized,
+        surface_counts: counts, faceted_fallback: true,
+        source_mesh_fallback: !cylinders, fallback_geometry_verified: true,
+        faceted_face_count: recovered ? recovered.faceCount - recognized : faces,
         faceted_patch_count: count, topology_vertex_count: recovered?.vertices ?? vertices,
         topology_edge_count: recovered?.edges ?? edges, adjacency_count: recovered?.edges ?? edges },
-      score: { volume_error_percent: volumeError,
+      score: { ...(agreement && { chamfer_p95_mm: agreement.p95,
+          chamfer_max_mm: agreement.max, local_max_mm: agreement.max }),
+        volume_error_percent: volumeError,
         volume_comparable: true, valid_brep: true, valid_solid: true, component_count_match: true,
         step_geometry_verified: true },
-      warnings: [...(reason ? [reason] : []), recovered
+      warnings: [...(reason ? [reason] : []), cylinders
+        ? 'Circular bore walls and coplanar faces were recovered. Other regions retain the source facets.'
+        : recovered
         ? 'Coplanar triangles were merged into CAD faces. Other regions retain the source facets.'
         : 'The STEP preserves the STL triangles as CAD faces.'],
       elapsed_seconds: (performance.now() - started) / 1000,
@@ -202,7 +224,7 @@ export async function buildFaceted(job, started, reason) {
     const text = new TextEncoder();
     return { report, files: {
       'reconstruction.step': text.encode(recovered?.step ?? encoded.step),
-      'reconstruction.stl': previewStl(mesh),
+      'reconstruction.stl': recovered?.preview ?? previewStl(mesh),
       'report.json': text.encode(JSON.stringify(report, null, 2)),
       'surface_graph.json': text.encode(JSON.stringify({ visualization: recovered
         ? { step_edges: recovered.stepEdges } : { global_faceted_fallback: true } })),

@@ -1605,7 +1605,7 @@ async function renderResult(report, options = {}) {
       ? `${featureCount} features`
       : baseLabels[report.plan?.base?.kind] || "Parametric solid";
   document.querySelector("#constructionUnit").textContent = surfaceMode
-    ? partialRecovery ? "Planes merged"
+    ? partialRecovery ? (report.surface.surface_counts.cylinder ? "Bores recovered" : "Planes merged")
     : exactFacets ? "Source STL triangles" : surfaceFallback
       ? `${report.surface.brep_face_count} B-rep faces · ${report.surface.faceted_face_count} fallback`
       : `${report.surface.brep_face_count} fitted B-rep faces`
@@ -1712,7 +1712,7 @@ async function renderResult(report, options = {}) {
         report.surface.closed
           ? report.surface.faceted_fallback
             ? partialRecovery
-              ? "Closed solid with merged planar faces"
+              ? (report.surface.surface_counts.cylinder ? "Closed solid with cylindrical bores and planar faces" : "Closed solid with merged planar faces")
               : report.surface.source_mesh_fallback
               ? report.surface.simplified_fallback
                 ? "Closed faceted solid from a reduced mesh"

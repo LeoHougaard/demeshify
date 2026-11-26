@@ -37,7 +37,7 @@ self.onmessage = async ({ data: job }) => {
   async function tryFaceted(reason, pyodide, directory, requireRecovery = false) {
     try {
       const { buildFaceted } = await import('./faceted-step.js');
-      const result = await buildFaceted(job, started, reason);
+      const result = await buildFaceted(job, started, reason, () => send('ready'));
       if (!result || (requireRecovery && result.report.implementation !== 'hybrid')) return false;
       const diagnostic = `${directory}/analytic_diagnostic.step`;
       if (pyodide?.FS.analyzePath(diagnostic).exists) {

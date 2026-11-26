@@ -27,6 +27,11 @@ To exercise planar recovery across the five complex Voron parts, set
 runner blocks the external Python runtime assets so that the automatic
 fallback runs. It checks the face reduction against the downloaded STEP.
 
+For circular bore recovery, pass the motor plate STL and Fusion housing
+`36451_1a7f9437_9.stl` as individual inputs with `SMOKE_FAIL_PYTHON=1`,
+`SMOKE_EXPECT_IMPLEMENTATION=hybrid` and `SMOKE_MIN_CYLINDERS=4`.
+The cylinder check counts surfaces in each downloaded STEP after native import.
+
 Capture the 25-part preview suite with `--visual` in place of `--complex`. It
 includes the ten complex parts and fifteen additional parts with bores, curved
 profiles, and cutouts. The runner waits for the STEP preview and its edge legend
