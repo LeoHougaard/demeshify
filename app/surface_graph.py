@@ -1832,6 +1832,38 @@ def _torus_errors(
     return np.hypot(radial - major_radius, axial) - minor_radius
 
 
+def _torus_jacobian(
+    parameters: np.ndarray, points: np.ndarray, distance_tolerance: float
+) -> np.ndarray:
+    relative = points - parameters[:3]
+    raw_axis = parameters[3:6]
+    length = float(np.linalg.norm(raw_axis))
+    scale = max(length, 1e-15)
+    axis = raw_axis / scale
+    major, minor = np.exp(parameters[6:8])
+    axial = relative @ axis
+    planar = relative - np.outer(axial, axis)
+    radial = np.linalg.norm(planar, axis=1)
+    tube = np.hypot(radial - major, axial)
+    # Use zero subgradients at the axis and the tube centerline.
+    radial_unit = planar / np.where(radial > 0, radial, 1.0)[:, None]
+    denominator = np.where(tube > 0, tube, 1.0)
+    dr = (radial - major) / denominator
+    dz = axial / denominator
+    planar_gradient = dr[:, None] * radial_unit
+    axial_gradient = dz - planar_gradient @ axis
+    jac = np.zeros((len(points) + 1, 8))
+    jac[:-1, :3] = -planar_gradient - np.outer(axial_gradient, axis)
+    axis_gradient = axial_gradient[:, None] * relative - axial[:, None] * planar_gradient
+    if length > 1e-15:
+        axis_gradient -= np.outer(axis_gradient @ axis, axis)
+        jac[-1, 3:6] = axis * distance_tolerance
+    jac[:-1, 3:6] = axis_gradient / scale
+    jac[:-1, 6] = -major * dr
+    jac[:-1, 7] = -minor
+    return jac
+
+
 def _fit_torus(
     points: np.ndarray,
     face_centers: np.ndarray,
@@ -1914,6 +1946,7 @@ def _fit_torus(
                     math.log(diagonal),
                 ],
             ),
+            jac=lambda x: _torus_jacobian(x, sample_points, distance_tolerance),
             loss="soft_l1",
             f_scale=distance_tolerance,
             max_nfev=max_nfev,
@@ -2507,6 +2540,7 @@ def _fit_seeded_torus(
                 math.log(major_radius),
                 math.log(minor_radius),
             ],
+            jac=lambda x: _torus_jacobian(x, points, distance_tolerance),
             loss="soft_l1",
             f_scale=distance_tolerance,
             max_nfev=100,
