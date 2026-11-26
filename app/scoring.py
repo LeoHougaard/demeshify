@@ -114,10 +114,18 @@ def _spatial_samples(points: np.ndarray, maximum: int) -> np.ndarray:
     span[span == 0] = 1
     budget = maximum - len(extrema)
 
+    point_indices = np.arange(len(points))
+    normalized = np.ascontiguousarray(((ordered - origin) / span).T)
+
     def cell_starts(resolution: int) -> np.ndarray:
-        cells = ((ordered - origin) / span * resolution).astype(np.int64)
-        cells = np.minimum(cells, resolution - 1)
-        keys = (cells[:, 0] * resolution + cells[:, 1]) * resolution + cells[:, 2]
+        cells = (normalized * resolution).astype(np.int64)
+        np.minimum(cells, resolution - 1, out=cells)
+        keys = (cells[0] * resolution + cells[1]) * resolution + cells[2]
+        # For compact grids reduce directly to the first ordered point per cell.
+        if resolution ** 3 <= len(points) * 2:
+            first = np.full(resolution ** 3, len(points), dtype=np.intp)
+            np.minimum.at(first, keys, point_indices)
+            return first[first < len(points)]
         return np.unique(keys, return_index=True)[1]
 
     # Use the finest grid that fits the budget. On surfaces this adapts to their
