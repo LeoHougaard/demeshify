@@ -190,15 +190,19 @@ def load_mesh(path: Path, file_name: str, input_units: str = "mm") -> MeshData:
     if not isinstance(loaded, trimesh.Trimesh) or len(loaded.faces) == 0:
         raise ValueError("The STL contains no triangles")
 
-    mesh = loaded.copy()
+    mesh = loaded
     source_face_indices = np.arange(len(mesh.faces), dtype=np.int64)
     if not np.all(np.isfinite(mesh.vertices)):
         raise ValueError("The STL contains non-finite coordinates")
     # STL vertices are already quantized by the file format. Merge only exact
     # coordinate rows; trimesh's default tolerance can join distinct nearby bodies.
+    # Sort fixed-width byte keys to avoid field-by-field row comparisons.
+    # IEEE signed zeros compare equal, so canonicalize them only in the keys.
+    keys = np.array(mesh.vertices, order="C", copy=True)
+    keys[keys == 0] = 0
+    row_type = np.dtype((np.void, keys.strides[0]))
     _, first_vertices, inverse_vertices = np.unique(
-        mesh.vertices,
-        axis=0,
+        keys.view(row_type).ravel(),
         return_index=True,
         return_inverse=True,
     )
