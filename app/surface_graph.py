@@ -2232,20 +2232,22 @@ def _detect_planar_patches(
     component_labels = np.full(len(mesh.faces), -1, dtype=np.int64)
     for component_index, face_indices in enumerate(components):
         component_labels[face_indices] = component_index
-    boundary_alignments: list[list[float]] = [[] for _ in components]
-    for first_face, second_face in np.asarray(mesh.face_adjacency, dtype=np.int64):
-        first_label = component_labels[first_face]
-        second_label = component_labels[second_face]
-        if first_label == second_label:
-            continue
-        alignment = float(normals[first_face] @ normals[second_face])
-        if first_label >= 0:
-            boundary_alignments[first_label].append(alignment)
-        if second_label >= 0:
-            boundary_alignments[second_label].append(alignment)
+    adjacent = np.asarray(mesh.face_adjacency, dtype=np.int64)
+    labels = component_labels[adjacent]
+    crosses = labels[:, 0] != labels[:, 1]
+    first, second = adjacent[crosses].T
+    labels = labels[crosses]
+    alignments = (normals[first, None, :] @ normals[second, :, None]).ravel()
+    smooth = alignments >= math.cos(math.radians(continuous_angle_degrees))
+    boundary_labels = labels.ravel()
+    smooth_labels = labels[smooth].ravel()
+    boundary_counts = np.bincount(boundary_labels[boundary_labels >= 0], minlength=len(components))
+    smooth_counts = np.bincount(smooth_labels[smooth_labels >= 0], minlength=len(components))
+    area_faces = np.asarray(mesh.area_faces)
+    mesh_area = float(mesh.area)
     raw: list[tuple[float, np.ndarray, np.ndarray, np.ndarray, float, float]] = []
     for component_index, face_indices in enumerate(components):
-        area = float(np.sum(mesh.area_faces[face_indices]))
+        area = float(np.sum(area_faces[face_indices]))
         if area < minimum_area:
             continue
         # A tessellated cylinder, cone, sphere, torus, or freeform consists of
@@ -2254,29 +2256,20 @@ def _detect_planar_patches(
         # facets together so their combined node set can compete for one best-fit
         # mathematical surface below. Large planes remain reliable seeds even
         # when they meet a tangent blend.
-        alignments = boundary_alignments[component_index]
-        smooth_fraction = (
-            float(
-                np.mean(
-                    np.asarray(alignments)
-                    >= math.cos(math.radians(continuous_angle_degrees))
-                )
-            )
-            if alignments
-            else 0.0
-        )
+        boundary_count = boundary_counts[component_index]
+        smooth_fraction = smooth_counts[component_index] / boundary_count if boundary_count else 0.0
         if (
             smooth_fraction >= 0.4
             and (
-                area < float(mesh.area) * 0.01
+                area < mesh_area * 0.01
                 or (
-                    area < float(mesh.area) * 0.08
+                    area < mesh_area * 0.08
                     and len(face_indices) < 8
                 )
             )
         ):
             continue
-        weights = np.asarray(mesh.area_faces[face_indices], dtype=float)
+        weights = np.asarray(area_faces[face_indices], dtype=float)
         normal = np.average(normals[face_indices], axis=0, weights=weights)
         normal /= max(float(np.linalg.norm(normal)), 1e-12)
         origin = np.average(centers[face_indices], axis=0, weights=weights)
