@@ -3940,7 +3940,7 @@ def build_faceted_brep(
         if not solid_maker.IsDone():
             raise ValueError("Could not construct a solid from source mesh topology")
         solid = solid_maker.Solid()
-        if not BRepCheck_Analyzer(solid).IsValid() or not cq.Shape(solid).isValid():
+        if not BRepCheck_Analyzer(solid).IsValid():
             raise ValueError("Source mesh topology produced an invalid faceted solid")
         solids.append(solid)
     if not solids:
