@@ -220,3 +220,28 @@ def test_whole_source_cone_survives_before_any_local_or_generic_fit():
     assert len(pieces) == 1 and pieces[0][0].kind == 'cone'
     assert np.array_equal(pieces[0][1], residual)
     assert pieces[0][0].max_error < 1e-8
+
+def test_revolution_axis_jacobian_matches_centered_differences():
+    rng = np.random.default_rng(17)
+    centers = rng.normal(size=(31, 3))
+    normals = rng.normal(size=centers.shape)
+    normals /= np.linalg.norm(normals, axis=1)[:, None]
+    x = np.array([0.3, -0.6, 0.4, 1.2, 0.4, -0.7])
+    scale = 4.0
+    centers[0] = x[3:] + x[:3] * 0.2
+
+    def residual(params):
+        length = np.linalg.norm(params[:3])
+        tangent = np.cross(params[:3] / length, centers - params[3:])
+        radii = np.maximum(np.linalg.norm(tangent, axis=1), scale * 1e-5)
+        return np.r_[np.sum(normals * tangent, axis=1) / radii, 0.1 * (length - 1)]
+
+    step = 1e-7
+    numerical = np.column_stack([
+        (residual(x + delta) - residual(x - delta)) / (2 * step)
+        for delta in np.eye(6) * step
+    ])
+    np.testing.assert_allclose(
+        graph._revolution_normal_jacobian(x, centers, normals, scale),
+        numerical, atol=1e-8, rtol=1e-7,
+    )

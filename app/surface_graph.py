@@ -594,6 +594,31 @@ def _fit_linear_extrusion_patch(
     )
 
 
+def _revolution_normal_jacobian(
+    parameters: np.ndarray, centers: np.ndarray, normals: np.ndarray, scale: float,
+) -> np.ndarray:
+    raw_axis = parameters[:3]
+    length = max(float(np.linalg.norm(raw_axis)), 1e-12)
+    axis = raw_axis / length
+    # Shifting the origin along the axis leaves the cross product invariant.
+    offsets = centers - parameters[3:]
+    tangents = np.cross(axis, offsets)
+    radii = np.linalg.norm(tangents, axis=1)
+    floor = scale * 1e-5
+    denominator = np.maximum(radii, floor)
+    projection = np.einsum("ij,ij->i", normals, tangents) / denominator**2
+    projection[radii <= floor] = 0.0
+    gradient = (normals - projection[:, None] * tangents) / denominator[:, None]
+    axis_gradient = np.cross(offsets, gradient)
+    jac = np.zeros((len(centers) + 1, 6))
+    if length > 1e-12:
+        axis_gradient -= np.outer(axis_gradient @ axis, axis)
+        jac[-1, :3] = 0.1 * axis
+    jac[:-1, :3] = axis_gradient / length
+    jac[:-1, 3:] = np.cross(axis, gradient)
+    return jac
+
+
 def _fit_surface_of_revolution_patch(
     mesh: object,
     face_indices: np.ndarray,
@@ -660,6 +685,7 @@ def _fit_surface_of_revolution_patch(
             fitted = least_squares(
                 objective,
                 np.r_[initial_axis, initial_origin],
+                jac=lambda x: _revolution_normal_jacobian(x, centers, normals, scale),
                 bounds=(lower, upper),
                 max_nfev=300,
                 loss="soft_l1",
