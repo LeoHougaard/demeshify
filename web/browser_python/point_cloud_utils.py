@@ -109,7 +109,8 @@ def closest_points_on_mesh(p, v, f):
                         # The distance to the enclosing box is a lower bound.
                         offsets = np.maximum(lower[cand] - points[q], points[q] - upper[cand])
                         np.maximum(offsets, 0, out=offsets)
-                        keep = (cand != faces[q]) & (_dot(offsets, offsets) <= (distances[q] + slack) ** 2)
+                        within_bound = _dot(offsets, offsets) <= (distances[q] + slack) ** 2
+                        keep = (cand != faces[q]) & within_bound
                         if not keep.any():
                             continue
                         cand, q = cand[keep], q[keep]
