@@ -30,7 +30,7 @@ const subtract = (a, b) => a.map((value, i) => value - b[i]);
 const dot = (a, b) => a.reduce((sum, value, i) => sum + value * b[i], 0);
 const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 
-function encodeSolid(mesh, entity, merge) {
+function indexSolid(mesh) {
   const triangles = [], points = [], normals = [], edges = new Map(), ids = new Map();
   let volume = 0, area = 0;
   for (let offset = 0; offset < mesh.coordinates.length; offset += 9) {
@@ -61,6 +61,10 @@ function encodeSolid(mesh, entity, merge) {
   }
   if (!Math.abs(volume) || [...edges.values()].some(mask => mask !== 3)) return null;
 
+  return { points, triangles, normals, volume, area, edgeCount: edges.size };
+}
+
+function encodeSolid({ points, triangles, normals, volume }, entity, merge) {
   const pointIds = points.map(point => entity(`CARTESIAN_POINT('',${coords(point)})`));
   const regions = merge ? mergePlanar(points, triangles, normals)
     : triangles.map((triangle, i) => ({ loops: [triangle], normal: normals[i] }));
@@ -86,20 +90,19 @@ function encodeSolid(mesh, entity, merge) {
   });
   const shell = entity(`CLOSED_SHELL('',${refs(faces)})`);
   return {
-    solid: entity(`FACETED_BREP('',#${shell})`), volume: Math.abs(volume), area, faces: faces.length,
-    vertices: points.length, edges: edges.size, planar, boundaries: [...retainedEdges.values()],
+    solid: entity(`FACETED_BREP('',#${shell})`), faces: faces.length,
+    planar, boundaries: [...retainedEdges.values()],
   };
 }
 
-function encodeSolids(meshes, merge = false) {
+function encodeSolids(solids, merge = false) {
   const rows = [header];
   let last = 12;
   function entity(value) {
     rows.push(`#${++last}=${value};\n`);
     return last;
   }
-  const bodies = meshes.map(mesh => encodeSolid(mesh, entity, merge));
-  if (bodies.some(body => !body)) return null;
+  const bodies = solids.map(solid => encodeSolid(solid, entity, merge));
   const representation = entity(`SHAPE_REPRESENTATION('',${refs(bodies.map(body => body.solid))},#12)`);
   entity(`SHAPE_DEFINITION_REPRESENTATION(#8,#${representation})`);
   rows.push('ENDSEC;\nEND-ISO-10303-21;\n');
@@ -140,21 +143,25 @@ export async function buildFaceted(job, started, reason) {
   const automatic = Boolean(reason) && job.mode !== 'faceted';
   if (!mesh || mesh.coordinates.length / 9 > (automatic ? 25_000 : 20_000)) return null;
   const meshes = splitSeparatedBodies(mesh);
-  const encoded = meshes && encodeSolids(meshes);
-  if (!encoded) return null;
+  const solids = meshes?.map(indexSolid);
+  if (!solids || solids.some(solid => !solid)) return null;
+  let encoded;
   const kernel = await getKernel();
   const checkpoint = kernel.checkpoint();
   try {
-    const count = encoded.bodies.length;
-    const total = (field) => encoded.bodies.reduce((sum, body) => sum + body[field], 0);
-    const faces = total('faces'), vertices = total('vertices'), edges = total('edges');
+    const count = solids.length;
+    const total = (field) => solids.reduce((sum, solid) => sum + solid[field], 0);
+    const faces = solids.reduce((sum, solid) => sum + solid.triangles.length, 0);
+    const vertices = solids.reduce((sum, solid) => sum + solid.points.length, 0);
+    const edges = total('edgeCount');
+    const volume = solids.reduce((sum, solid) => sum + Math.abs(solid.volume), 0);
     let recovered;
     if (automatic) {
       try {
-        const compact = encodeSolids(meshes, true);
-        if (compact && compact.bodies.reduce((sum, body) => sum + body.faces, 0) < faces) {
+        const compact = encodeSolids(solids, true);
+        if (compact.bodies.reduce((sum, body) => sum + body.faces, 0) < faces) {
           recovered = recoverPlanes(kernel, compact,
-            { volume: total('volume'), area: total('area') }, faces);
+            { volume, area: total('area') }, faces);
         }
       } catch {
         // Keep the verified source geometry if an optional recovery fails.
@@ -162,13 +169,14 @@ export async function buildFaceted(job, started, reason) {
     }
     let volumeError = recovered?.volumeError;
     if (!recovered) {
+      encoded = encodeSolids(solids);
       const reopened = kernel.importStep(encoded.step);
       if (!kernel.isValid(reopened) || kernel.subShapeCount(reopened, 'solid') !== count
           || kernel.subShapeCount(reopened, 'shell') !== count
           || kernel.subShapeCount(reopened, 'face') !== faces
           || kernel.subShapeCount(reopened, 'vertex') !== vertices
           || kernel.subShapeCount(reopened, 'edge') !== edges) return null;
-      volumeError = 100 * Math.abs(kernel.getVolume(reopened) / total('volume') - 1);
+      volumeError = 100 * Math.abs(kernel.getVolume(reopened) / volume - 1);
       const areaError = Math.abs(kernel.getSurfaceArea(reopened) / total('area') - 1);
       if (!Number.isFinite(volumeError + areaError) || volumeError > 0.001 || areaError > 1e-5) return null;
     }
