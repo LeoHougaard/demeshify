@@ -3063,6 +3063,7 @@ def _extract_local_torus_regions(
             )
         ]
         best: tuple[float, _AnalyticFit, np.ndarray] | None = None
+        seen_supports: set[frozenset[int]] = set()
         for raw_seed in seeds:
             seed = int(raw_seed)
             queue = [seed]
@@ -3078,6 +3079,12 @@ def _extract_local_torus_regions(
                     queue.append(candidate)
                     if len(visited) >= 400:
                         break
+            # Within this peel both the sorted fit input and the inlier search
+            # are identical for seeds that reach exactly the same faces.
+            support = frozenset(visited)
+            if support in seen_supports:
+                continue
+            seen_supports.add(support)
             sample = np.asarray(sorted(visited), dtype=np.int64)
             fit = _fit_seeded_torus(
                 data,
