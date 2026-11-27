@@ -20,6 +20,7 @@ def test_only_complete_inward_cylinder_is_cut_from_faceted_stock(tmp_path):
 
     result = build_bore_topology_brep(data, graph)
     assert result is not None and result.faceted_fallback and result.faceted_face_count > 0
+    assert result.surface_counts == {"cylinder": 1}
     export_surface_brep(result, tmp_path)
     shape = load_step_shape(tmp_path / "reconstruction.step")
     assert shape.isValid() and len(shape.Solids()) == len(shape.Shells()) == 1

@@ -4104,7 +4104,7 @@ def build_bore_topology_brep(data: MeshData, graph: SurfaceGraph) -> SurfaceBRep
     recovered = {p.patch_id for p in bores}
     residual = [p.patch_id for p in graph.patches if p.patch_id not in recovered]
     return SurfaceBRepResult(
-        shape=shape, graph=graph, surface_counts=carrier.surface_counts,
+        shape=shape, graph=graph, surface_counts={"cylinder": len(bores)},
         face_count=len(faces), solid_count=1, free_edge_count=0,
         sewing_tolerance=tolerance, valid=True, closed=True,
         topology_vertex_count=vertices, topology_edge_count=edges,
