@@ -273,7 +273,8 @@ def recover_prismatic_solid(
                 faces = shape.Faces()
                 # The ring fit accounts for every node and band. Section
                 # sketches also need the independent curved-support check.
-                if method != "ring_revolution" and not _preserves_curved_supports(get_graph(), faces):
+                if (method != "ring_revolution"
+                        and not _preserves_curved_supports(get_graph(), faces)):
                     continue
                 cq.exporters.export(shape, str(working / "reconstruction.step"))
                 score = score_exported_shape(data, working)

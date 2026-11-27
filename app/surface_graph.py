@@ -4858,7 +4858,8 @@ def _rebalance_tangent_cylinder_torus_boundaries(
 
 def _fit_tangent_cone_fillet(
     mesh: object, plane: PlanarPatch, rim: np.ndarray, torus: ToroidalPatch,
-    flanks: list[CylindricalPatch | SurfaceOfRevolutionPatch], contact: np.ndarray, tolerance: float,
+    flanks: list[CylindricalPatch | SurfaceOfRevolutionPatch],
+    contact: np.ndarray, tolerance: float,
     normal_tolerance: float, index: int, datum: CylindricalPatch,
 ) -> tuple[ConicalPatch, ToroidalPatch] | None:
     """Solve a circular fillet tangent to a plane and a straight conical meridian."""
