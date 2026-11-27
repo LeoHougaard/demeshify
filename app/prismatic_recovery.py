@@ -13,14 +13,18 @@ from pathlib import Path
 
 import cadquery as cq
 import numpy as np
+import trimesh
 
 from .cad import build_plan
 from .extrusion_end_trims import trimmed_extrusion
+from .intersecting_turns import recover_intersecting_turns
 from .mesh import MeshData, mesh_warnings
 from .profiles import AXES, _clean, generate_layered_candidates, generate_prismatic_candidates
 from .ring_recovery import recover_ring_revolution
 from .schemas import Axis, ReconstructionReport, SurfaceBRepReport
 from .scoring import _point_mesh_distances, _step_mesh, score_exported_shape
+from .step import load_step_shape
+from .step_preview import export_stl_preview
 from .surface_graph import SurfaceGraph, _edge_chains, _plane_basis, detect_surface_graph
 from .verification import acceptance_threshold, passes_geometry_gate
 
@@ -257,9 +261,15 @@ def recover_prismatic_solid(
         try:
             shape = _chamfered_prism(data, get_graph)
         except Exception:
-            return
+            shape = None
         if shape is not None:
             yield shape, "rim_chamfered_extrusion"
+        try:
+            intersecting = recover_intersecting_turns(data)
+        except Exception:
+            return
+        if intersecting is not None:
+            yield intersecting, "intersecting_turned_walls"
 
     for shape, method in shapes():
         with tempfile.TemporaryDirectory(dir=directory, prefix="sweep-") as temporary:
@@ -271,16 +281,24 @@ def recover_prismatic_solid(
                 if abs(shape.Volume() - source_volume) > source_volume * 0.02:
                     continue
                 faces = shape.Faces()
-                # The ring fit accounts for every node and band. Section
+                # The turned fits account for every band or patch. Section
                 # sketches also need the independent curved-support check.
-                if (method != "ring_revolution"
+                if (method not in {"ring_revolution", "intersecting_turned_walls"}
                         and not _preserves_curved_supports(get_graph(), faces)):
                     continue
                 cq.exporters.export(shape, str(working / "reconstruction.step"))
                 score = score_exported_shape(data, working)
                 if not passes_geometry_gate(score, acceptance_threshold(data.diagonal)):
                     continue
-                if not shape.exportStl(
+                if method == "intersecting_turned_walls":
+                    preview_path = working / "reconstruction.stl"
+                    delivered = load_step_shape(working / "reconstruction.step")
+                    export_stl_preview(delivered, preview_path)
+                    preview = trimesh.load_mesh(preview_path)
+                    if (not preview.is_volume or preview.body_count != 1
+                            or preview.euler_number != data.mesh.euler_number):
+                        continue
+                elif not shape.exportStl(
                     str(working / "reconstruction.stl"), tolerance=0.01,
                     angularTolerance=0.04, relative=False, parallel=False,
                 ):
@@ -315,7 +333,10 @@ def recover_prismatic_solid(
                     surface=SurfaceBRepReport(
                         recognized_surface_count=len(faces), surface_counts=dict(counts),
                         adjacency_count=len(shape.Edges()), brep_face_count=len(faces),
-                        solid_count=1, free_edge_count=0, sewing_tolerance_mm=0,
+                        solid_count=1, free_edge_count=0,
+                        sewing_tolerance_mm=(
+                            data.diagonal * 0.0001 if method == "intersecting_turned_walls" else 0
+                        ),
                         closed=True, topology_vertex_count=len(shape.Vertices()),
                         topology_edge_count=len(shape.Edges()),
                     ),
