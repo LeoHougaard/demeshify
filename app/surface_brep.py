@@ -4913,6 +4913,58 @@ def _nest_closed_solids(solids: list[cq.Solid], tolerance: float) -> cq.Shape:
     return assembled[0] if len(assembled) == 1 else cq.Compound.makeCompound(assembled)
 
 
+def build_spherical_blend_brep(data: MeshData) -> SurfaceBRepResult | None:
+    """Recover tangent caps, drilled transitions and ruled sheets as one shell."""
+    from .chart_trims import chart_graph, trim_charts
+    from .spherical_blends import spherical_charts
+
+    if (
+        not data.report.watertight
+        or data.report.body_count != 1
+        or not 0 < len(data.mesh.faces) < 20_000
+    ):
+        return None
+    graph = detect_surface_graph(data)
+    if not graph.freeform_patches or not graph.conical_patches or graph.toroidal_patches:
+        return None
+    charts = spherical_charts(data, graph)
+    if not charts:
+        return None
+    tolerance = max(data.diagonal * 0.00008, 1e-7)
+    faces = trim_charts(data.mesh, charts, tolerance)
+    sewing, solids = _sew_faces(faces, tolerance)
+    if len(solids) != 1 or sewing.NbMultipleEdges():
+        return None
+    shape = cq.Shape.cast(solids[0])
+    if shape.Volume() < 0:
+        shape = cq.Shape.cast(shape.wrapped.Reversed())
+    if not shape.isValid() or abs(shape.Volume() - data.mesh.volume) > 0.02 * abs(data.mesh.volume):
+        return None
+    # Each trimmed chart is a disk with zero or more inner wires. Sewing
+    # must preserve the complete cell complex, including drilled passages.
+    solid_faces = shape.Faces()
+    vertices, edges = len(shape.Vertices()), len(shape.Edges())
+    euler = vertices - edges + sum(2 - len(face.Wires()) for face in solid_faces)
+    if len(solid_faces) != len(faces) or euler != data.mesh.euler_number:
+        return None
+    charted = chart_graph(data.mesh, charts, tolerance)
+    charted.source_face_indices = data.source_face_indices
+    return SurfaceBRepResult(
+        shape=shape,
+        graph=charted,
+        surface_counts=dict(Counter(chart.kind for chart in charts)),
+        face_count=len(solid_faces),
+        solid_count=1,
+        free_edge_count=0,
+        sewing_tolerance=tolerance,
+        valid=True,
+        closed=True,
+        topology_vertex_count=vertices,
+        topology_edge_count=edges,
+        point_fitted_face_count=len(charted.freeform_patches),
+    )
+
+
 def build_surface_brep(
     data: MeshData,
     progress_callback: Callable[[str], None] | None = None,

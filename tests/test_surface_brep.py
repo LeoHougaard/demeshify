@@ -994,3 +994,23 @@ def test_invalid_worker_solid_preserves_diagnostic_then_uses_faceted_carrier(
     roundtrip = cq.importers.importStep(str(tmp_path / "reconstruction.step")).val()
     assert roundtrip.isValid()
     assert len(roundtrip.Solids()) == 1
+
+
+def test_unverified_blend_candidate_leaves_standard_reconstruction_available(tmp_path, monkeypatch):
+    path = tmp_path / "input.stl"
+    mesh = trimesh.creation.box(extents=(7, 5, 3))
+    mesh.export(path)
+    ordinary = build_surface_brep(load_mesh(path, path.name))
+    undersized = replace(ordinary, shape=ordinary.shape.scale(0.5))
+    monkeypatch.setattr(surface_reconstruction, "recover_prismatic_solid", lambda *_: None)
+    monkeypatch.setattr(surface_reconstruction, "build_spherical_blend_brep", lambda _: undersized)
+    stages = []
+
+    report = reconstruct_surfaces(
+        "blend", path, path.name, progress_callback=stages.append, isolate=False
+    )
+
+    assert "surface_spherical_blend_verification_start" in stages
+    assert report.status == "complete"
+    reopened = cq.importers.importStep(str(tmp_path / "reconstruction.step")).val()
+    assert reopened.Volume() == pytest.approx(mesh.volume)

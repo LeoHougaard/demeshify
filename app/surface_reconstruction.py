@@ -22,6 +22,7 @@ from .surface_brep import (
     build_bore_topology_brep,
     build_faceted_brep,
     build_planar_topology_brep,
+    build_spherical_blend_brep,
     build_surface_brep,
     export_surface_brep,
 )
@@ -103,58 +104,66 @@ def _reconstruct_surfaces_direct(
         update("surface_reconstruction_complete preview=reconstruction.stl")
         return recovered
     update("surface_detection_start")
-    result = build_surface_brep(data, update)
     threshold = _acceptance_threshold(data.diagonal)
-    partition_score = None
-    if not result.closed and result.graph.cylindrical_patches and result.graph.conical_patches:
-        # A partition supplies a different trim topology. Keep the ordinary
-        # recovery available until the exported partition passes its own score.
-        with tempfile.TemporaryDirectory(dir=stl_path.parent, prefix="partition-") as temporary:
+    def verify_alternative(candidate, prefix):
+        with tempfile.TemporaryDirectory(dir=stl_path.parent, prefix=prefix) as temporary:
             working = Path(temporary)
+            export_surface_brep(
+                candidate, working, data.source_path, source_unit_scale=data.report.unit_scale,
+            )
+            grade = score_exported_shape(data, working, require_solid=True)
+            if not _passes_surface_gate(candidate, grade, threshold):
+                return None
+            for name in ("reconstruction.step", "reconstruction.stl", "surface_graph.json"):
+                shutil.copy2(working / name, stl_path.parent / name)
+            return grade
+
+    result = score = None
+    try:
+        candidate = build_spherical_blend_brep(data)
+        if candidate is not None:
+            update("surface_spherical_blend_verification_start")
+            score = verify_alternative(candidate, "blend-")
+            if score is not None:
+                result = candidate
+    except Exception:
+        # A failed alternate construction leaves the ordinary fitter available.
+        pass
+    if result is None:
+        result = build_surface_brep(data, update)
+        if not result.closed and result.graph.cylindrical_patches and result.graph.conical_patches:
             try:
                 from .creased_solid import recover_creased_solid
 
                 candidate = recover_creased_solid(data, result.graph)
                 if candidate is not None:
-                    export_surface_brep(candidate, working)
-                    candidate_score = score_exported_shape(data, working, require_solid=True)
-                    if _passes_surface_gate(candidate, candidate_score, threshold):
-                        for name in (
-                            "reconstruction.step", "reconstruction.stl", "surface_graph.json",
-                        ):
-                            shutil.copy2(working / name, stl_path.parent / name)
-                        result, partition_score = candidate, candidate_score
+                    score = verify_alternative(candidate, "partition-")
+                    if score is not None:
+                        result = candidate
                         update("surface_partition_verified")
             except Exception:
                 pass
-    # An open freeform fit cannot pass verification or enter fine trimming.
-    # Avoid tessellating that failed face set when a supported bore can be
-    # retained on a closed source carrier. The same STEP gate still applies.
-    if not result.closed and result.graph.freeform_patches and result.graph.cylindrical_patches:
-        try:
-            hybrid = build_bore_topology_brep(data, result.graph)
-        except Exception:
-            hybrid = None
-        if hybrid is not None:
-            result = hybrid
-            update("surface_bore_topology_recovered")
-    if partition_score is None:
-        update("surface_export_start")
-        export_surface_brep(
-            result,
-            stl_path.parent,
-            data.source_path,
-            source_unit_scale=data.report.unit_scale,
-        )
-    # Freeform fits have already had their only eligible bore repair above.
-    diagnostic_only = (
-        browser_recovery and data.report.watertight and not result.closed
-        and bool(result.graph.freeform_patches)
-    )
-    score = partition_score
-    if score is None and not diagnostic_only:
-        update("surface_verification_start preview=reconstruction.stl")
-        score = score_exported_shape(data, stl_path.parent, require_solid=False)
+        # Retain a supported bore on a closed carrier before scoring open diagnostics.
+        if not result.closed and result.graph.freeform_patches and result.graph.cylindrical_patches:
+            try:
+                hybrid = build_bore_topology_brep(data, result.graph)
+            except Exception:
+                hybrid = None
+            if hybrid is not None:
+                result = hybrid
+                update("surface_bore_topology_recovered")
+        if score is None:
+            update("surface_export_start")
+            export_surface_brep(
+                result, stl_path.parent, data.source_path, source_unit_scale=data.report.unit_scale,
+            )
+            diagnostic_only = (
+                browser_recovery and data.report.watertight and not result.closed
+                and bool(result.graph.freeform_patches)
+            )
+            if not diagnostic_only:
+                update("surface_verification_start preview=reconstruction.stl")
+                score = score_exported_shape(data, stl_path.parent, require_solid=False)
     passed = score is not None and _passes_surface_gate(result, score, threshold)
 
     if (
