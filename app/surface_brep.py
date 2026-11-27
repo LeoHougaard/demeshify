@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import shutil
+import tempfile
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -5609,6 +5610,30 @@ def _build_surface_brep_single(
     )
 
 
+def _rejoin_split_exchange(shape: cq.Shape, step_path: Path) -> cq.Shape | None:
+    """Repair a STEP exchange that split one sewn solid along a shared face."""
+    solids = shape.Solids()
+    if len(solids) < 2 or not shape.isValid() or unowned_geometry_counts(shape):
+        return None
+    try:
+        volume = sum(solid.Volume() for solid in solids)
+        rejoined = solids[0].fuse(*solids[1:]).clean()
+        if (len(rejoined.Solids()) != 1 or not rejoined.isValid()
+                or abs(rejoined.Volume() - volume) > volume * 1e-6):
+            return None
+        with tempfile.TemporaryDirectory(dir=step_path.parent, prefix="step-rejoin-") as temporary:
+            candidate = Path(temporary) / step_path.name
+            cq.exporters.export(rejoined, str(candidate))
+            reopened = load_step_shape(candidate)
+            if (len(reopened.Solids()) != 1 or not reopened.isValid()
+                    or unowned_geometry_counts(reopened)):
+                return None
+            candidate.replace(step_path)
+        return reopened
+    except Exception:
+        return None
+
+
 def export_surface_brep(
     result: SurfaceBRepResult,
     directory: Path,
@@ -5637,6 +5662,15 @@ def export_surface_brep(
             )
         except Exception:
             exchange_valid = False
+        if not exchange_valid and roundtrip is not None and result.solid_count == 1:
+            rejoined = _rejoin_split_exchange(roundtrip, step_path)
+            if rejoined is not None:
+                roundtrip = rejoined
+                result.shape = rejoined
+                result.joined_shape = rejoined
+                result.face_count = len(rejoined.Faces())
+                exchange_valid = True
+                result.warnings.append("Rejoined solid regions separated by STEP exchange.")
         if not exchange_valid:
             # Kernel-valid periodic faces can still fail while their p-curves
             # are translated into STEP. Never advertise that artifact as a

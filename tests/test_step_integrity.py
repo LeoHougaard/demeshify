@@ -5,7 +5,8 @@ from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
 
 from app.mesh import load_mesh
 from app.scoring import score_exported_shape
-from app.surface_brep import build_faceted_brep, export_surface_brep
+from app.step import load_step_shape
+from app.surface_brep import _rejoin_split_exchange, build_faceted_brep, export_surface_brep
 from app.verification import (
     acceptance_threshold,
     passes_geometry_gate,
@@ -150,3 +151,22 @@ def test_export_roundtrip_downgrades_geometry_outside_solids(tmp_path, box, kind
     assert result.solid_count == 0
     assert result.joined_shape is not None
     assert any("downgraded" in warning for warning in result.warnings)
+
+@pytest.mark.parametrize("gap", [0.0, 0.02])
+def test_split_step_repair_requires_contact_and_preserves_volume(tmp_path, gap):
+    base = cq.Solid.makeBox(10, 10, 3)
+    boss = cq.Solid.makeCylinder(2, 4, cq.Vector(2, 5, 3 + gap))
+    path = _write_roots((base, boss), tmp_path)
+    original = path.read_bytes()
+
+    repaired = _rejoin_split_exchange(load_step_shape(path), path)
+
+    if gap:
+        assert repaired is None
+        assert path.read_bytes() == original
+    else:
+        assert repaired is not None
+        assert repaired.isValid()
+        assert len(repaired.Solids()) == 1
+        assert repaired.Volume() == pytest.approx(base.Volume() + boss.Volume())
+        assert any(face.geomType() == "CYLINDER" for face in repaired.Faces())
