@@ -2813,8 +2813,11 @@ def _graph_bspline_face_impl(
                 continue
             candidate = fitted.Surface()
             candidate_deviations: list[float] = []
-            for point in validation_points:
-                projection = GeomAPI_ProjectPointOnSurf(_point(point), candidate)
+            # The point overload preserves the original projection tolerance.
+            projection = GeomAPI_ProjectPointOnSurf(_point(validation_points[0]), candidate)
+            for index, point in enumerate(validation_points):
+                if index:
+                    projection.Perform(_point(point))
                 if projection.NbPoints() == 0:
                     candidate_deviations = []
                     break
