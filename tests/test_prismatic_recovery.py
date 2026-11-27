@@ -9,6 +9,27 @@ from app.schemas import Axis, ExtrudeFeature, PolygonProfile, ReconstructionPlan
 from app.surface_graph import detect_surface_graph
 
 
+def test_interrupted_conical_rim_preserves_the_flats_and_cylindrical_sides(tmp_path):
+    wheel = cq.Solid.makeCylinder(5, 4)
+    flats = cq.Workplane("XY").box(8, 12, 4, centered=(True, True, False)).val()
+    envelope = cq.Solid.makeCone(4.5, 8.5, 4)
+    shape = wheel.intersect(flats).intersect(envelope)
+    source = tmp_path / "input.stl"
+    shape.exportStl(str(source), tolerance=0.01, angularTolerance=0.09, relative=False)
+
+    report = recover_prismatic_solid(load_mesh(source, source.name), "rim", tmp_path)
+
+    assert report and report.score.step_geometry_verified
+    graph = json.loads((tmp_path / "surface_graph.json").read_text())
+    assert graph["recovery_method"] == "conically_trimmed_extrusion"
+    step = cq.importers.importStep(str(tmp_path / "reconstruction.step")).solids().val()
+    assert step.isValid()
+    for kind in ("PLANE", "CYLINDER", "CONE"):
+        expected = sum(f.Area() for f in shape.Faces() if f.geomType() == kind)
+        actual = sum(f.Area() for f in step.Faces() if f.geomType() == kind)
+        assert abs(actual - expected) < 0.02
+
+
 def test_prismatic_recovery_retains_holes_and_exports_verified_cad(tmp_path):
     source = cq.Workplane("XY").box(20, 12, 2).faces(">Z").workplane().hole(4)
     path = tmp_path / "input.stl"

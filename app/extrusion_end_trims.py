@@ -70,6 +70,25 @@ def _outline_edges(xy, to_world, tolerance):
     cursor = 0
 
     def add_transition(sample):
+        # Different triangulations above and below a shoulder can interleave
+        # irregularly spaced nodes on one dimensionable cylindrical arc.
+        circle = _circle_values(sample) if len(sample) >= 4 else None
+        if circle and np.max(circle[3]) <= tolerance:
+            angles = np.unwrap(np.arctan2(sample[:, 1] - circle[1], sample[:, 0] - circle[0]))
+            steps = np.diff(angles)
+            if (
+                np.all(steps * steps[0] > 0)
+                and np.max(np.abs(steps)) < np.deg2rad(40)
+                and np.ptp(angles) > np.deg2rad(2)
+            ):
+                edges.append(
+                    cq.Edge.makeThreePointArc(
+                        to_world(sample[0]),
+                        to_world(sample[len(sample) // 2]),
+                        to_world(sample[-1]),
+                    )
+                )
+                return
         # Thin triangles on an extruded spline can contribute several almost
         # coincident projected nodes. Reduce them before interpolating.
         reduced = np.array(LineString(sample).simplify(tolerance * 12).coords)
@@ -78,7 +97,10 @@ def _outline_edges(xy, to_world, tolerance):
         corners = np.flatnonzero(np.sum(dirs[:-1] * dirs[1:], axis=1) < np.cos(np.deg2rad(28))) + 1
         for left, right in zip(np.r_[0, corners], np.r_[corners, len(reduced) - 1], strict=True):
             pts = [to_world(p) for p in reduced[left : right + 1]]
-            edges.append(cq.Edge.makeLine(*pts) if len(pts) == 2 else cq.Edge.makeSpline(pts))
+            if len(pts) < 4:
+                edges.extend(cq.Edge.makeLine(a, b) for a, b in zip(pts, pts[1:], strict=False))
+            else:
+                edges.append(cq.Edge.makeSpline(pts))
 
     for start, stop in spans:
         end = min(stop + 2, len(xy))
@@ -103,7 +125,7 @@ def _outline_edges(xy, to_world, tolerance):
     return edges
 
 
-def _section_wires(data, axis, middle, world, tolerance, side_faces):
+def _section_wires(data, axis, middle, world, tolerance, side_faces, circles):
     # Sections supply the ordering. Use actual side-wall mesh nodes for curve
     # fitting so diagonal triangle intersections do not distort trimmed flanks.
     lines = [LineString(_project(r, axis)) for r in _section_rings(data, axis, middle)]
@@ -125,12 +147,21 @@ def _section_wires(data, axis, middle, world, tolerance, side_faces):
         xy = xy[np.linalg.norm(xy - np.roll(xy, 1, axis=0), axis=1) > tolerance]
         if len(xy) < 3:
             return []
+        # A shoulder exposes only part of a cylinder that is measurable as a
+        # complete circle in an adjoining slab. Place the shared rim nodes on
+        # that same circle to avoid a sliver cap at the union.
+        for center, radius in circles:
+            offsets = xy - center
+            lengths = np.linalg.norm(offsets, axis=1)
+            on_rim = np.abs(lengths - radius) < tolerance
+            xy[on_rim] = center + offsets[on_rim] * (radius / lengths[on_rim, None])
         circle = _circle_values(xy)
         if (
             circle
             and np.max(circle[3]) < tolerance
             and _fit_circle(np.vstack((xy, xy[0])), tolerance) is not None
         ):
+            circles.append((np.array(circle[:2]), circle[2]))
             wire = cq.Wire.makeCircle(circle[2], world(circle[:2]), cq.Vector(*AXES[axis][0]))
         else:
             edges = _outline_edges(xy, world, tolerance)
@@ -141,22 +172,11 @@ def _section_wires(data, axis, middle, world, tolerance, side_faces):
     return sorted(wires, key=lambda w: cq.Face.makeFromWires(w).Area(), reverse=True)
 
 
-def _trimmed_prism(data: MeshData, axis: Axis, tolerance: float) -> cq.Shape | None:
+def _slab(data: MeshData, axis: Axis, low, high, band, caps, tolerance, circles):
     mesh = data.mesh
     normal, u, v, index = AXES[axis]
-    low, high = mesh.bounds[:, index]
     axial = mesh.face_normals[:, index]
-    caps = np.abs(axial) > 1 - 1e-8
-    if not np.any(axial[caps] > 0) or not np.any(axial[caps] < 0):
-        return None
-    cap_planes = mesh.triangles_center[caps, index]
-    if np.any(np.minimum(abs(cap_planes - low), abs(cap_planes - high)) > tolerance):
-        return None
-    # A triangulated spline sweep can have slightly tilted normals. All
-    # distinctly sloping faces must be accounted for by the fitted end trims.
-    oblique = (np.abs(axial) > 0.2) & ~caps
-    if not oblique.any():
-        return None
+    oblique = (np.abs(axial) > 0.2) & ~caps & band
     trims = []
     middle = (low + high) / 2
     for sign, end in ((-1, low), (1, high)):
@@ -170,14 +190,14 @@ def _trimmed_prism(data: MeshData, axis: Axis, tolerance: float) -> cq.Shape | N
     def world(point):
         return cq.Vector(*(normal * low + u * point[0] + v * point[1]))
 
-    wires = _section_wires(data, axis, middle, world, tolerance, ~(oblique | caps))
+    wires = _section_wires(data, axis, middle, world, tolerance, band & ~(oblique | caps), circles)
     if not wires:
         return None
     shape = cq.Solid.extrudeLinear(wires[0], wires[1:], cq.Vector(*(normal * (high - low))))
+    # Extend each cone past its full-radius rim to avoid a near-coincident
+    # seam between the fitted cone and the outer circular sketch arcs.
     for a, b, center, r0, r1 in trims:
         slope = (r1 - r0) / (b - a)
-        # Extend the conical support past the full-radius rim. A finite band
-        # would introduce a seam almost coincident with the outer sketch arcs.
         envelope = cq.Solid.makeCone(
             r0 + slope * (low - a),
             r0 + slope * (high - a),
@@ -186,7 +206,54 @@ def _trimmed_prism(data: MeshData, axis: Axis, tolerance: float) -> cq.Shape | N
             cq.Vector(*normal),
         )
         shape = shape.intersect(envelope)
-    return shape.clean()
+    return shape, bool(trims and len(wires[0].Edges()) > 1)
+
+
+def _trimmed_prism(data: MeshData, axis: Axis, tolerance: float) -> cq.Shape | None:
+    mesh = data.mesh
+    index = AXES[axis][3]
+    low, high = mesh.bounds[:, index]
+    axial = mesh.face_normals[:, index]
+    caps = np.abs(axial) > 1 - 1e-8
+    if not np.any(axial[caps] > 0) or not np.any(axial[caps] < 0):
+        return None
+    # Planar shoulders partition the mesh into at most a base and three additions.
+    levels = np.sort(mesh.triangles_center[caps, index])
+    levels = levels[np.r_[True, np.diff(levels) > tolerance]]
+    if (
+        not 2 <= len(levels) <= 5
+        or abs(levels[0] - low) > tolerance
+        or abs(levels[-1] - high) > tolerance
+    ):
+        return None
+    oblique = (np.abs(axial) > 0.2) & ~caps
+    if not np.any(oblique):
+        return None
+    heights = mesh.triangles[:, :, index]
+    bottom, top = heights.min(1), heights.max(1)
+    bands = []
+    for low, high in zip(levels, levels[1:], strict=False):
+        # Include walls spanning a shoulder even when their triangle centroid
+        # is in the neighboring slab. Their projection is shared.
+        band = (top > low + tolerance) & (bottom < high - tolerance)
+        bands.append((low, high, band))
+    circles = []
+    solids = []
+    profiled_trim = False
+    # Resolve simple complete outlines before fitting their partial traces in
+    # more detailed sections.
+    for low, high, band in sorted(bands, key=lambda item: np.count_nonzero(item[2])):
+        slab = _slab(data, axis, low, high, band, caps, tolerance, circles)
+        if slab is None:
+            return None
+        solid, has_profiled_trim = slab
+        solids.append(solid)
+        profiled_trim |= has_profiled_trim
+    if not profiled_trim:
+        return None
+    if len(solids) == 1:
+        return solids[0].clean()
+    return solids[0].fuse(*solids[1:]).clean()
 
 
 def trimmed_extrusion(data: MeshData) -> cq.Shape | None:
