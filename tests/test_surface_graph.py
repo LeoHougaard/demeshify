@@ -90,6 +90,28 @@ def test_surface_graph_recognizes_arbitrary_axis_cylinder() -> None:
     _assert_complete_partition(graph, len(mesh.faces))
 
 
+@pytest.mark.parametrize("has_wall", [True, False])
+def test_tangent_bend_distinguishes_a_flat_wall_from_uniform_chords(has_wall: bool) -> None:
+    run = [0] * 8 if has_wall else []
+    angles = np.deg2rad([60, *run, 0.6, 1.2, 1.8, 2.4, 3, 3.6])
+    steps = np.column_stack((np.cos(angles), np.sin(angles)))
+    profile = np.vstack(([0, 0], np.cumsum(steps, axis=0)))
+    vertices = [(x, y, z) for x, z in profile for y in range(5)]
+    faces = []
+    for panel in range(len(angles)):
+        for row in range(4):
+            a = panel * 5 + row
+            faces.extend(((a, a + 5, a + 6), (a, a + 6, a + 1)))
+    mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+    graph = detect_surface_graph(_mesh_data(mesh), distance_tolerance=0.009)
+
+    if has_wall:
+        assert any(set(p.face_indices) == set(range(8, 72)) for p in graph.planar_patches)
+    else:
+        assert all(max(p.face_indices) < 8 for p in graph.planar_patches)
+    _assert_complete_partition(graph, len(mesh.faces))
+
+
 def test_coarse_cylinder_facets_compete_as_one_point_fitted_surface() -> None:
     mesh = trimesh.creation.cylinder(radius=3.0, height=8.0, sections=16)
 

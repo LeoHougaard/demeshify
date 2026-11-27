@@ -2384,6 +2384,50 @@ def _locally_coplanar_components(
     ]
 
 
+def _recovers_dominant_planes(
+    mesh: object, local_components: list[np.ndarray], local: list[PlanarPatch],
+    strict: list[PlanarPatch], tolerance: float,
+) -> bool:
+    """Resolve a patch-count disagreement using coplanar source area."""
+    local_regions = {frozenset(p.face_indices) for p in local}
+    strict_regions = {frozenset(p.face_indices) for p in strict}
+    if not local_regions or not local_regions.issubset(strict_regions):
+        return False
+
+    # Gradual curvature can chain a whole flat wall into a rejected local
+    # component. Many short planar chord strips can also boost the seed-based
+    # count. Credit at most one well-supported wall per split component so
+    # a series of individually flat chords cannot accumulate planar evidence.
+    gained_area = 0.0
+    supported_area = np.zeros(len(local_components))
+    owners = np.empty(len(mesh.faces), dtype=np.int64)
+    for index, component in enumerate(local_components):
+        owners[component] = index
+    for patch in strict:
+        indices = patch.face_indices
+        region = frozenset(indices)
+        if region in local_regions:
+            continue
+        gained_area += patch.area
+        owner = int(owners[indices[0]])
+        if (
+            len(indices) < 8 or patch.area < mesh.area * 0.01
+            or len(indices) >= len(local_components[owner])
+            or not np.all(owners[indices] == owner)
+        ):
+            continue
+        areas = mesh.area_faces[indices]
+        seed = indices[np.argmax(areas)]
+        normal = mesh.face_normals[seed]
+        origin = mesh.vertices[mesh.faces[seed, 0]]
+        distances = (mesh.vertices[mesh.faces[indices]] - origin) @ normal
+        on_plane = np.max(np.abs(distances), axis=1) <= tolerance * 0.001
+        if np.count_nonzero(on_plane) >= 8:
+            area = float(areas[on_plane].sum())
+            supported_area[owner] = max(supported_area[owner], area)
+    return float(supported_area.sum()) > max(gained_area * 0.5, sum(p.area for p in local))
+
+
 def _detect_planar_patches(
     data: MeshData,
     components: list[np.ndarray],
@@ -5141,11 +5185,13 @@ def detect_surface_graph(
             minimum_area,
             smooth_angle_degrees,
         )
-        bounded_strict_gain = (
-            len(local_planes) < len(strict_planes)
-            <= max(len(local_planes) * 2, len(local_planes) + 2)
-        )
-        if bounded_strict_gain:
+        count_limit = max(len(local_planes) * 2, len(local_planes) + 2)
+        bounded_strict_gain = len(local_planes) < len(strict_planes) <= count_limit
+        if bounded_strict_gain or (
+            len(strict_planes) > count_limit and _recovers_dominant_planes(
+                mesh, local_components, local_planes, strict_planes, tolerance,
+            )
+        ):
             coplanar_components, planar_patches = strict_components, strict_planes
         else:
             coplanar_components, planar_patches = local_components, local_planes
