@@ -79,6 +79,8 @@ def _reconstruct_surfaces_direct(
     original_name: str,
     input_units: str = "mm",
     progress_callback: Callable[[str], None] | None = None,
+    *,
+    browser_recovery: bool = False,
 ) -> ReconstructionReport:
     """Recover, trim, sew, and verify a surface-based OpenCascade solid."""
 
@@ -121,9 +123,16 @@ def _reconstruct_surfaces_direct(
         data.source_path,
         source_unit_scale=data.report.unit_scale,
     )
-    update("surface_verification_start preview=reconstruction.stl")
-    score = score_exported_shape(data, stl_path.parent, require_solid=False)
-    passed = _passes_surface_gate(result, score, threshold)
+    # Freeform fits have already had their only eligible bore repair above.
+    diagnostic_only = (
+        browser_recovery and data.report.watertight and not result.closed
+        and bool(result.graph.freeform_patches)
+    )
+    score = None
+    if not diagnostic_only:
+        update("surface_verification_start preview=reconstruction.stl")
+        score = score_exported_shape(data, stl_path.parent, require_solid=False)
+    passed = score is not None and _passes_surface_gate(result, score, threshold)
 
     if (
         not passed and data.report.watertight and data.report.body_count == 1
@@ -184,17 +193,20 @@ def _reconstruct_surfaces_direct(
                 pass
 
     warnings = [*mesh_warnings(data), *result.warnings]
-    warnings.extend(verification_warnings(score, threshold))
+    if score is not None:
+        warnings.extend(verification_warnings(score, threshold))
     if result.point_fitted_face_count:
         warnings.append(
             f"{result.point_fitted_face_count} residual regions were represented "
             "by B-spline surfaces fitted to STL boundary and interior nodes."
         )
     geometry_verified = (
-        result.valid and result.closed and result.free_edge_count == 0
+        score is not None and result.valid and result.closed and result.free_edge_count == 0
         and passes_geometry_gate(score, threshold)
     )
-    if not passed and not geometry_verified:
+    if score is None:
+        warnings.append("Open fitted STEP retained for diagnosis. Distance scoring was skipped.")
+    elif not passed and not geometry_verified:
         message = (
             "Surface recognition produced a valid fitted B-rep face set, but the "
             "joining experiment is not yet watertight. Closure is not used as a "

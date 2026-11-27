@@ -11,8 +11,8 @@ from .progress import apply_stage, new_progress, public_progress
 from .surface_reconstruction import (
     _preserve_analytic_diagnostic,
     _reconstruct_faceted_only,
+    _reconstruct_surfaces_direct,
     _report_has_valid_solid,
-    reconstruct_surfaces,
 )
 
 
@@ -64,10 +64,15 @@ def convert(
     if recovery_reason:
         report = _reconstruct_faceted_only(run_id, path, filename, units, recovery_reason, update)
     else:
-        report = reconstruct_surfaces(run_id, path, filename, units, update, isolate=False)
+        report = _reconstruct_surfaces_direct(
+            run_id, path, filename, units, update, browser_recovery=True,
+        )
         if report.mesh.watertight and not _report_has_valid_solid(report):
             _preserve_analytic_diagnostic(path.parent)
-            pending_recovery = "the analytic STEP did not pass the solid and geometry checks"
+            pending_recovery = (
+                "the fitted STEP was open and was retained for diagnosis" if report.score is None
+                else "the analytic STEP did not pass the solid and geometry checks"
+            )
     surface = report.surface
     if (not pending_recovery and surface and not surface.faceted_fallback
             and 0 < surface.brep_face_count <= 2000):
