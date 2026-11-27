@@ -4,6 +4,7 @@ import cadquery as cq
 import numpy as np
 import pytest
 import trimesh
+from OCP.BRepMesh import BRepMesh_IncrementalMesh
 
 import app.scoring as scoring
 from app.mesh import load_mesh
@@ -83,6 +84,22 @@ def test_verification_mesh_deflection_is_absolute_on_large_curved_faces():
     side_centers = mesh.triangles_center[np.abs(mesh.face_normals[:, 2]) < 0.5]
     radial_error = 100 - np.linalg.norm(side_centers[:, :2], axis=1)
     assert np.max(radial_error) <= tolerance * 1.1
+
+
+def test_verification_mesh_retains_placed_nodes_and_oriented_triangle_order():
+    def placed():
+        shape = cq.Solid.makeCylinder(2, 4).moved(cq.Location((8, 3, -1), (1, 0, 0), 23))
+        return cq.Shape.cast(shape.wrapped.Reversed())
+
+    tolerance = 0.005
+    reference = placed()
+    BRepMesh_IncrementalMesh(reference.wrapped, tolerance, False, 0.04, False)
+    vertices, faces = reference.tessellate(tolerance, angularTolerance=0.04)
+    expected = trimesh.Trimesh(vertices=[v.toTuple() for v in vertices], faces=faces)
+
+    actual = _step_mesh(placed(), tolerance)
+    np.testing.assert_array_equal(actual.vertices, expected.vertices)
+    np.testing.assert_array_equal(actual.faces, expected.faces)
 
 
 def test_dense_triangular_step_is_verified_from_its_exact_faces(tmp_path, monkeypatch):

@@ -1,6 +1,8 @@
 from pathlib import Path
 
 import cadquery as cq
+import numpy as np
+from OCP.Poly import Poly_Triangulation
 from OCP.TopAbs import (
     TopAbs_EDGE,
     TopAbs_FACE,
@@ -9,7 +11,24 @@ from OCP.TopAbs import (
     TopAbs_WIRE,
 )
 from OCP.TopExp import TopExp
+from OCP.TopLoc import TopLoc_Location
 from OCP.TopTools import TopTools_IndexedMapOfShape
+
+
+def triangulation_arrays(
+    poly: Poly_Triangulation, location: TopLoc_Location,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Extract placed nodes and zero-based native triangles in OCCT order."""
+    nodes = (poly.Node(i) for i in range(1, poly.NbNodes() + 1))
+    if not location.IsIdentity():
+        transform = location.Transformation()
+        nodes = (point.Transformed(transform) for point in nodes)
+    points = np.asarray([point.Coord() for point in nodes], dtype=np.float64)
+    triangles = np.asarray(
+        [poly.Triangle(i).Get() for i in range(1, poly.NbTriangles() + 1)], dtype=np.int64,
+    )
+    triangles -= 1
+    return points.reshape(-1, 3), triangles.reshape(-1, 3)
 
 
 def load_step_shape(path: Path) -> cq.Shape:

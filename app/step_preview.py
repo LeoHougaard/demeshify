@@ -27,6 +27,8 @@ from OCP.TopExp import TopExp
 from OCP.TopLoc import TopLoc_Location
 from OCP.TopTools import TopTools_IndexedMapOfShape
 
+from .step import triangulation_arrays
+
 
 class DegeneratePreviewTriangle(ValueError):
     """The native tessellation cannot be represented as complete binary STL."""
@@ -99,18 +101,11 @@ def _complete_triangles(shape: cq.Shape) -> int:
         poly = BRep_Tool.Triangulation_s(face.wrapped, location)
         if poly is None or poly.NbNodes() < 3 or poly.NbTriangles() < 1:
             raise ValueError("Preview tessellation omitted a face")
-        transform = location.Transformation()
-        points = np.asarray([
-            (p.X(), p.Y(), p.Z())
-            for p in (poly.Node(i).Transformed(transform) for i in range(1, poly.NbNodes() + 1))
-        ])
+        points, triangles = triangulation_arrays(poly, location)
         with np.errstate(over="ignore", invalid="ignore"):
             encoded = points.astype(np.float32)
             if not np.all(np.isfinite(encoded)):
                 raise ValueError("Preview coordinates exceed the binary STL range")
-        triangles = np.asarray([
-            (t.Value(1) - 1, t.Value(2) - 1, t.Value(3) - 1) for t in poly.Triangles()
-        ], dtype=np.int64)
         if np.any(triangles < 0) or np.any(triangles >= len(points)):
             raise ValueError("Preview tessellation contains invalid triangle indices")
         native_corners = points[triangles]
