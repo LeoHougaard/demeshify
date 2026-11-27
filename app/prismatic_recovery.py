@@ -13,6 +13,7 @@ import cadquery as cq
 import numpy as np
 
 from .cad import build_plan
+from .extrusion_end_trims import trimmed_extrusion
 from .mesh import MeshData, mesh_warnings
 from .profiles import AXES, _clean, generate_layered_candidates, generate_prismatic_candidates
 from .ring_recovery import recover_ring_revolution
@@ -139,6 +140,12 @@ def recover_prismatic_solid(
             turned = None
         if turned is not None:
             yield turned, "ring_revolution"
+        try:
+            trimmed = trimmed_extrusion(data)
+        except Exception:
+            trimmed = None
+        if trimmed is not None:
+            yield trimmed, "conically_trimmed_extrusion"
         for candidate, method, restore_bores in candidates():
             try:
                 shape = build_plan(candidate.plan).val()
