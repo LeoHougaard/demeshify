@@ -1540,7 +1540,10 @@ async function renderResult(report, options = {}) {
   const surfaceFallback = Boolean(surfaceMode && report.surface.faceted_fallback);
   const verifiedFallback = Boolean(surfaceFallback && report.surface.fallback_geometry_verified);
   const exactFacets = verifiedFallback && report.implementation === "faceted";
-  const partialRecovery = verifiedFallback && report.implementation === "hybrid";
+  const partialRecovery = verifiedFallback && (
+    report.implementation === "hybrid"
+    || (!report.surface.source_mesh_fallback && report.surface.brep_face_count > report.surface.faceted_face_count)
+  );
   const semantic = report.plan?.representation !== "sampled_approximation";
   document.querySelector("#resultTitle").textContent = complete
     ? surfaceMode
@@ -1605,7 +1608,10 @@ async function renderResult(report, options = {}) {
       ? `${featureCount} features`
       : baseLabels[report.plan?.base?.kind] || "Parametric solid";
   document.querySelector("#constructionUnit").textContent = surfaceMode
-    ? partialRecovery ? (report.surface.surface_counts.cylinder ? "Bores recovered" : "Planes merged")
+    ? partialRecovery
+      ? report.implementation === "hybrid"
+        ? (report.surface.surface_counts.cylinder ? "Bores recovered" : "Planes merged")
+        : "Surfaces recovered"
     : exactFacets ? "Source STL triangles" : surfaceFallback
       ? `${report.surface.brep_face_count} B-rep faces · ${report.surface.faceted_face_count} fallback`
       : `${report.surface.brep_face_count} fitted B-rep faces`
@@ -1712,7 +1718,9 @@ async function renderResult(report, options = {}) {
         report.surface.closed
           ? report.surface.faceted_fallback
             ? partialRecovery
-              ? (report.surface.surface_counts.cylinder ? "Closed solid with cylindrical bores and planar faces" : "Closed solid with merged planar faces")
+              ? report.implementation === "hybrid"
+                ? (report.surface.surface_counts.cylinder ? "Closed solid with cylindrical bores and planar faces" : "Closed solid with merged planar faces")
+                : "Closed hybrid analytic/conforming-facet solid"
               : report.surface.source_mesh_fallback
               ? report.surface.simplified_fallback
                 ? "Closed faceted solid from a reduced mesh"
