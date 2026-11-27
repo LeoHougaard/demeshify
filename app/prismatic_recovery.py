@@ -1,4 +1,4 @@
-"""Recover constant-section solids before attempting independent face trimming."""
+"""Recover swept solids before attempting independent face trimming."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ import numpy as np
 from .cad import build_plan
 from .mesh import MeshData, mesh_warnings
 from .profiles import AXES, _clean, generate_layered_candidates, generate_prismatic_candidates
+from .ring_recovery import recover_ring_revolution
 from .schemas import Axis, ReconstructionReport, SurfaceBRepReport
 from .scoring import score_exported_shape
 from .surface_graph import SurfaceGraph, _plane_basis, detect_surface_graph
@@ -73,6 +74,20 @@ def _cut_conical_bores(
     return shape.cut(*tools) if tools else None
 
 
+def _preserves_curved_supports(data: MeshData, faces: list[cq.Face]) -> bool:
+    # A close polygonal silhouette can erase short circular arcs. Preserve
+    # curved supports even when their loss would pass the distance gate.
+    fitted: Counter[str] = Counter()
+    for patch in detect_surface_graph(data).patches:
+        if (patch.kind in {"cylinder", "cone", "sphere", "torus"}
+                and patch.normal_error_degrees <= 1):
+            fitted[patch.kind] += patch.area
+    output: Counter[str] = Counter()
+    for face in faces:
+        output[face.geomType().lower()] += face.Area()
+    return all(output[kind] >= area * 0.95 for kind, area in fitted.items())
+
+
 def recover_prismatic_solid(
     data: MeshData, run_id: str, directory: Path,
 ) -> ReconstructionReport | None:
@@ -117,38 +132,39 @@ def recover_prismatic_solid(
                 if candidate.section_consistency >= 0.98 and len(candidate.plan.operations) <= 3:
                     yield candidate, "layered_extrusion_with_conical_bores", True
 
-    for candidate, method, restore_bores in candidates():
+    def shapes():
+        try:
+            turned = recover_ring_revolution(data)
+        except Exception:
+            turned = None
+        if turned is not None:
+            yield turned, "ring_revolution"
+        for candidate, method, restore_bores in candidates():
+            try:
+                shape = build_plan(candidate.plan).val()
+                if restore_bores:
+                    if not shape.isValid() or len(shape.Solids()) != 1:
+                        continue
+                    shape = _cut_conical_bores(shape, data, detect_surface_graph(data),
+                                               candidate.plan.base.axis)
+                if shape is not None:
+                    yield shape, method
+            except Exception:
+                continue
+
+    for shape, method in shapes():
         with tempfile.TemporaryDirectory(dir=directory, prefix="sweep-") as temporary:
             working = Path(temporary)
             try:
-                shape = build_plan(candidate.plan).val()
                 if not shape.isValid() or len(shape.Solids()) != 1:
                     continue
-                if restore_bores:
-                    graph = detect_surface_graph(data)
-                    shape = _cut_conical_bores(shape, data, graph, candidate.plan.base.axis)
-                    if shape is None or not shape.isValid() or len(shape.Solids()) != 1:
-                        continue
                 source_volume = abs(float(data.mesh.volume))
                 if abs(shape.Volume() - source_volume) > source_volume * 0.02:
                     continue
-                graph = detect_surface_graph(data)
                 faces = shape.Faces()
-                fitted_areas: Counter[str] = Counter()
-                for patch in graph.patches:
-                    if (
-                        patch.kind in {"cylinder", "cone", "sphere", "torus"}
-                        and patch.normal_error_degrees <= 1.0
-                    ):
-                        fitted_areas[patch.kind] += patch.area
-                output_areas: Counter[str] = Counter()
-                for face in faces:
-                    output_areas[face.geomType().lower()] += face.Area()
-                # A close polygonal silhouette can erase short circular arcs.
-                # Keep recognized curved supports even when that loss would
-                # fit within the absolute geometric error budget.
-                if any(output_areas[kind] < area * 0.95
-                       for kind, area in fitted_areas.items()):
+                # The ring fit accounts for every node and band. Section
+                # sketches also need the independent curved-support check.
+                if method != "ring_revolution" and not _preserves_curved_supports(data, faces):
                     continue
                 cq.exporters.export(shape, str(working / "reconstruction.step"))
                 score = score_exported_shape(data, working)
