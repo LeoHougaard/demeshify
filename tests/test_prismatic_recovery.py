@@ -1,9 +1,10 @@
 import json
+from collections import Counter
 
 import cadquery as cq
 
 from app.mesh import load_mesh
-from app.prismatic_recovery import _cut_conical_bores, recover_prismatic_solid
+from app.prismatic_recovery import _chamfered_prism, _cut_conical_bores, recover_prismatic_solid
 from app.profiles import PlanCandidate
 from app.schemas import Axis, ExtrudeFeature, PolygonProfile, ReconstructionPlan
 from app.surface_graph import detect_surface_graph
@@ -117,3 +118,31 @@ def test_conical_bore_recovery_does_not_cut_a_convex_boss(tmp_path):
 
     assert graph.conical_patches
     assert _cut_conical_bores(plate, data, graph, Axis.Z) is None
+
+
+def _oblique_chamfered_link(tmp_path, setback):
+    link = (cq.Workplane("XY").slot2D(30, 8).extrude(3)
+            .faces(">Z").workplane().pushPoints([(-11, 0), (11, 0)]).hole(2))
+    link = link.faces(">Z or <Z").edges().chamfer(0.2, setback).val()
+    link = link.rotate((0, 0, 0), (1, 2, 3), 42).translate((30, -12, 20))
+    path = tmp_path / "input.stl"
+    link.exportStl(str(path), tolerance=0.005, angularTolerance=0.08, relative=False)
+    return link, load_mesh(path, path.name)
+
+
+def test_oblique_chamfered_link_preserves_outer_arcs_and_pin_bores(tmp_path):
+    link, data = _oblique_chamfered_link(tmp_path, 0.2)
+    report = recover_prismatic_solid(data, "link", tmp_path)
+
+    assert report is not None and report.score.step_geometry_verified
+    output = cq.importers.importStep(str(tmp_path / "reconstruction.step")).val()
+    assert output.isValid() and len(output.Solids()) == 1
+    assert Counter(f.geomType() for f in output.Faces()) == Counter(
+        f.geomType() for f in link.Faces()
+    )
+    assert abs(output.Volume() - link.Volume()) < 0.001
+
+
+def test_near_diagonal_faces_do_not_prove_an_equal_setback(tmp_path):
+    _, data = _oblique_chamfered_link(tmp_path, 0.206)
+    assert _chamfered_prism(data, lambda: detect_surface_graph(data)) is None

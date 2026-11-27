@@ -7,6 +7,8 @@ import math
 import shutil
 import tempfile
 from collections import Counter
+from collections.abc import Callable
+from functools import cache
 from pathlib import Path
 
 import cadquery as cq
@@ -18,8 +20,8 @@ from .mesh import MeshData, mesh_warnings
 from .profiles import AXES, _clean, generate_layered_candidates, generate_prismatic_candidates
 from .ring_recovery import recover_ring_revolution
 from .schemas import Axis, ReconstructionReport, SurfaceBRepReport
-from .scoring import score_exported_shape
-from .surface_graph import SurfaceGraph, _plane_basis, detect_surface_graph
+from .scoring import _point_mesh_distances, _step_mesh, score_exported_shape
+from .surface_graph import SurfaceGraph, _edge_chains, _plane_basis, detect_surface_graph
 from .verification import acceptance_threshold, passes_geometry_gate
 
 
@@ -75,11 +77,11 @@ def _cut_conical_bores(
     return shape.cut(*tools) if tools else None
 
 
-def _preserves_curved_supports(data: MeshData, faces: list[cq.Face]) -> bool:
+def _preserves_curved_supports(graph: SurfaceGraph, faces: list[cq.Face]) -> bool:
     # A close polygonal silhouette can erase short circular arcs. Preserve
     # curved supports even when their loss would pass the distance gate.
     fitted: Counter[str] = Counter()
-    for patch in detect_surface_graph(data).patches:
+    for patch in graph.patches:
         if (patch.kind in {"cylinder", "cone", "sphere", "torus"}
                 and patch.normal_error_degrees <= 1):
             fitted[patch.kind] += patch.area
@@ -87,6 +89,95 @@ def _preserves_curved_supports(data: MeshData, faces: list[cq.Face]) -> bool:
     for face in faces:
         output[face.geomType().lower()] += face.Area()
     return all(output[kind] >= area * 0.95 for kind, area in fitted.items())
+
+
+def _chamfered_prism(data: MeshData, get_graph: Callable[[], SurfaceGraph]) -> cq.Shape | None:
+    """Build equal 45-degree rim chamfers on an arbitrarily placed extrusion."""
+    mesh = data.mesh
+    # Broad planar triangles provide a stable cap normal without another
+    # surface fit. A wrong proposal must fail the full-wall and cap tests.
+    axis = mesh.face_normals[np.argmax(mesh.area_faces)]
+    heights = mesh.vertices @ axis
+    lower, upper = heights.min(), heights.max()
+    tolerance = max(1e-7, data.diagonal * 2e-7)
+    cosine = mesh.face_normals @ axis
+    wall = np.abs(cosine) < 1e-4
+    cap = np.abs(cosine) > 1 - 1e-7
+    bevel = ~(wall | cap)
+    if not (wall.any() and cap.any() and bevel.any()):
+        return None
+    if np.any(np.abs(np.abs(cosine[bevel]) - math.sqrt(0.5)) > 0.03):
+        return None
+
+    face_heights = heights[mesh.faces]
+    bottom, top = face_heights[wall].min(), face_heights[wall].max()
+    width = bottom - lower
+    if width <= tolerance or abs(upper - top - width) > tolerance:
+        return None
+    if (np.any(face_heights[cap & (cosine < 0)] > lower + tolerance)
+            or np.any(face_heights[cap & (cosine > 0)] < upper - tolerance)
+            or np.any(face_heights[bevel & (cosine < 0)] > bottom + tolerance)
+            or np.any(face_heights[bevel & (cosine > 0)] < top - tolerance)):
+        return None
+
+    def on_base(point):
+        return cq.Vector(*(point + (lower - point @ axis) * axis))
+
+    edges = []
+    for patch in get_graph().patches:
+        faces = patch.face_indices
+        if not wall[faces].any():
+            continue
+        if not wall[faces].all() or patch.kind not in {"plane", "cylinder"}:
+            return None
+        # Preserve exact shared STL endpoints between adjacent lines and arcs.
+        # Only the boundary at the start of the straight wall defines the sketch.
+        boundary = mesh.faces[faces][:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2)
+        rim = boundary[np.all(np.abs(heights[boundary] - bottom) <= tolerance, axis=1)]
+        chains = _edge_chains(rim)
+        if len(chains) != 1:
+            return None
+        points = mesh.vertices[chains[0]]
+        if patch.kind == "plane":
+            edge = cq.Edge.makeLine(on_base(points[0]), on_base(points[-1]))
+        elif chains[0][0] == chains[0][-1]:
+            edge = cq.Edge.makeCircle(patch.radius, on_base(patch.origin), cq.Vector(*axis))
+        else:
+            edge = cq.Edge.makeThreePointArc(
+                on_base(points[0]), on_base(points[len(points) // 2]), on_base(points[-1]),
+            )
+        edges.append(edge)
+
+    wires = cq.Wire.combine(edges, tol=tolerance)
+    if not wires or not all(wire.IsClosed() for wire in wires):
+        return None
+    wires.sort(key=lambda wire: cq.Face.makeFromWires(wire).Area(), reverse=True)
+    prism = cq.Solid.extrudeLinear(wires[0], wires[1:], cq.Vector(*((upper - lower) * axis)))
+    rims = [
+        edge for edge in prism.Edges()
+        if np.ptp([axis @ vertex.Center().toTuple() for vertex in edge.Vertices()]) < tolerance
+    ]
+    shape = prism.chamfer(width, None, rims)
+    if not shape.isValid() or len(shape.Solids()) != 1:
+        return None
+    # Equal axial depths and approximately diagonal facet normals only propose
+    # the bevel. Check every bevel node on the bounded bevel faces themselves.
+    # A cap could otherwise hide a misplaced rim that lands inside its plane.
+    fit_tolerance = max(4 * tolerance, width * 0.002)
+    bevel_faces = [
+        face for face in shape.Faces()
+        if face.geomType() == "CONE" or (
+            face.geomType() == "PLANE"
+            and abs(abs(axis @ face.normalAt().toTuple()) - math.sqrt(0.5)) < 1e-5
+        )
+    ]
+    if not bevel_faces:
+        return None
+    verification_mesh = _step_mesh(cq.Compound.makeCompound(bevel_faces), fit_tolerance * 0.25)
+    nodes = mesh.vertices[np.unique(mesh.faces[bevel])]
+    if not np.all(_point_mesh_distances(verification_mesh, nodes) <= fit_tolerance):
+        return None
+    return shape
 
 
 def recover_prismatic_solid(
@@ -133,6 +224,10 @@ def recover_prismatic_solid(
                 if candidate.section_consistency >= 0.98 and len(candidate.plan.operations) <= 3:
                     yield candidate, "layered_extrusion_with_conical_bores", True
 
+    @cache
+    def get_graph():
+        return detect_surface_graph(data)
+
     def shapes():
         try:
             turned = recover_ring_revolution(data)
@@ -152,12 +247,19 @@ def recover_prismatic_solid(
                 if restore_bores:
                     if not shape.isValid() or len(shape.Solids()) != 1:
                         continue
-                    shape = _cut_conical_bores(shape, data, detect_surface_graph(data),
+                    shape = _cut_conical_bores(shape, data, get_graph(),
                                                candidate.plan.base.axis)
                 if shape is not None:
                     yield shape, method
             except Exception:
                 continue
+
+        try:
+            shape = _chamfered_prism(data, get_graph)
+        except Exception:
+            return
+        if shape is not None:
+            yield shape, "rim_chamfered_extrusion"
 
     for shape, method in shapes():
         with tempfile.TemporaryDirectory(dir=directory, prefix="sweep-") as temporary:
@@ -171,7 +273,7 @@ def recover_prismatic_solid(
                 faces = shape.Faces()
                 # The ring fit accounts for every node and band. Section
                 # sketches also need the independent curved-support check.
-                if method != "ring_revolution" and not _preserves_curved_supports(data, faces):
+                if method != "ring_revolution" and not _preserves_curved_supports(get_graph(), faces):
                     continue
                 cq.exporters.export(shape, str(working / "reconstruction.step"))
                 score = score_exported_shape(data, working)
