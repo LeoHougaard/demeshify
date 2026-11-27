@@ -280,10 +280,9 @@ function recognizeBody(mesh) {
   return rotatedProfile(mesh);
 }
 
-export function recognizePrisms(data, units) {
-  // Keep attempts bounded on inputs likely to need the full reconstruction engine.
+export function recognizePrisms(data, units, mesh) {
   if (data.byteLength > 1024 * 1024) return null;
-  const mesh = readStl(data, units);
+  mesh ??= readStl(data, units);
   if (!mesh) return null;
   const single = recognizeBody(mesh);
   const bodies = single ? [mesh] : splitSeparatedBodies(mesh);

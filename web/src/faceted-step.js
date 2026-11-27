@@ -1,6 +1,6 @@
 import { readStl } from './prism-profile.js';
 import { getKernel } from './prism-step.js';
-import { splitSeparatedBodies } from './mesh-bodies.js';
+import { indexSolid, splitSeparatedBodies } from './mesh-bodies.js';
 import { findBores, recoverBores } from './faceted-bores.js';
 import { mergePlanar } from './merge-planar.js';
 
@@ -27,44 +27,6 @@ DATA;
 
 const refs = ids => `(${ids.map(id => `#${id}`).join(',')})`;
 const coords = point => `(${point.map(value => value.toExponential(15).toUpperCase()).join(',')})`;
-const subtract = (a, b) => a.map((value, i) => value - b[i]);
-const dot = (a, b) => a.reduce((sum, value, i) => sum + value * b[i], 0);
-const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-
-function indexSolid(mesh) {
-  const triangles = [], points = [], normals = [], edges = new Map(), ids = new Map();
-  let volume = 0, area = 0;
-  for (let offset = 0; offset < mesh.coordinates.length; offset += 9) {
-    const vertices = [0, 3, 6].map(i => Array.from(mesh.coordinates.subarray(offset + i, offset + i + 3)));
-    const normal = cross(subtract(vertices[1], vertices[0]), subtract(vertices[2], vertices[0]));
-    const length = Math.hypot(...normal);
-    if (!length) return null;
-    normals.push(normal.map(value => value / length));
-    area += length / 2;
-    volume += dot(subtract(vertices[0], mesh.min), normal) / 6;
-    const triangle = vertices.map(point => {
-      const key = point.join(',');
-      if (!ids.has(key)) {
-        ids.set(key, points.length);
-        points.push(point);
-      }
-      return ids.get(key);
-    });
-    for (let i = 0; i < 3; i++) {
-      const a = triangle[i], b = triangle[(i + 1) % 3];
-      const key = a < b ? `${a}:${b}` : `${b}:${a}`;
-      const mask = a < b ? 1 : 2;
-      const old = edges.get(key) || 0;
-      if (old & mask) return null;
-      edges.set(key, old | mask);
-    }
-    triangles.push(triangle);
-  }
-  if (!Math.abs(volume) || [...edges.values()].some(mask => mask !== 3)) return null;
-
-  return { points, triangles, normals, volume, area, edgeCount: edges.size };
-}
-
 function encodeSolid({ points, triangles, normals, volume, area }, entity, merge, recognizeBores) {
   const pointIds = points.map(point => entity(`CARTESIAN_POINT('',${coords(point)})`));
   const regions = merge ? mergePlanar(points, triangles, normals)

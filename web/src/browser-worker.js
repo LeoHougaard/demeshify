@@ -1,5 +1,5 @@
 import { bootGeometryRuntime } from './browser-runtime.js';
-import { recognizePrisms } from './prism-profile.js';
+import { readStl, recognizePrisms } from './prism-profile.js';
 
 const sourceDir = '/demeshify';
 const diagnosticArtifacts = ['analytic_diagnostic.step', 'analytic_diagnostic_report.json'];
@@ -60,9 +60,11 @@ self.onmessage = async ({ data: job }) => {
         throw new Error('Fast faceted mode needs closed, consistently oriented, separated bodies with up to 20,000 triangles in total. Try Recognized surfaces for this STL.');
       }
     }
-    if (!job.reason) {
+    if (!job.reason && job.bytes.byteLength <= 1024 * 1024) {
+      let mesh;
       try {
-        const prisms = recognizePrisms(job.bytes, job.units);
+        mesh = readStl(job.bytes, job.units);
+        const prisms = mesh && recognizePrisms(job.bytes, job.units, mesh);
         if (prisms) {
           const { buildPrism } = await import('./prism-step.js');
           const result = await buildPrism(prisms, job, started);
@@ -76,7 +78,7 @@ self.onmessage = async ({ data: job }) => {
       }
       try {
         const { recognizeLayered } = await import('./layered-profile.js');
-        const proposal = recognizeLayered(job.bytes, job.units);
+        const proposal = mesh && recognizeLayered(job.bytes, job.units, mesh);
         if (proposal) {
           const { buildLayered } = await import('./layered-step.js');
           const result = await buildLayered(proposal, job, started);
@@ -87,6 +89,22 @@ self.onmessage = async ({ data: job }) => {
         }
       } catch {
         // Continue to full reconstruction if the layered candidate is rejected.
+      }
+      if (mesh && mesh.coordinates.length / 9 <= 2000) {
+        try {
+          const { recognizePolyhedron, constructPolyhedron } = await import('./polyhedron.js');
+          const proposal = recognizePolyhedron(mesh);
+          if (proposal) {
+            const { buildVerifiedSolid } = await import('./verified-solid.js');
+            const result = await buildVerifiedSolid(proposal, job, started, 'polyhedron', constructPolyhedron);
+            if (result) {
+              complete(result);
+              return;
+            }
+          }
+        } catch {
+          // Any unverified proposal still goes through the full reconstruction.
+        }
       }
     }
     let pyodide;
