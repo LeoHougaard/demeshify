@@ -66,6 +66,7 @@ from OCP.gp import (
     gp_Sphere,
     gp_Torus,
 )
+from OCP.Precision import Precision
 from OCP.ShapeAnalysis import ShapeAnalysis_FreeBounds, ShapeAnalysis_Shell
 from OCP.ShapeFix import (
     ShapeFix_Edge,
@@ -101,6 +102,7 @@ from scipy.spatial import cKDTree
 from shapely.geometry import LineString
 
 from .mesh import MeshData, closed_shell_topology, containment_parents, shell_depths
+from .scoring import _local_samples, _point_mesh_distances, _step_mesh
 from .step import load_step_shape, unowned_geometry_counts
 from .step_preview import DegeneratePreviewTriangle, export_stl_preview
 from .surface_graph import (
@@ -464,6 +466,7 @@ def _intersection_edge(
         if basis is not None and basis.IsPeriodic():
             edge_curve = basis
 
+    mesh_length = float(np.sum(np.linalg.norm(np.diff(points, axis=0), axis=1)))
     reverse = False
     if mesh_closed and curve_closed:
         if start is not None and end is not None and start.vertex.IsSame(end.vertex):
@@ -500,6 +503,11 @@ def _intersection_edge(
         last_parameter = float(unwrapped[-1])
         reverse = bool(last_parameter < first_parameter)
         low_parameter, high_parameter = sorted((first_parameter, last_parameter))
+        # On an ill-conditioned intersection spline, one parameter confusion
+        # interval can cover appreciable physical length. Use the source-edge
+        # fallback if OCCT cannot resolve the trim to the fitting tolerance.
+        if (high_parameter - low_parameter) * tolerance <= Precision.PConfusion_s() * mesh_length:
+            return None
         if start is not None and end is not None:
             low_vertex, high_vertex = (
                 (end.vertex, start.vertex) if reverse else (start.vertex, end.vertex)
@@ -518,7 +526,6 @@ def _intersection_edge(
     edge = maker.Edge()
     if reverse:
         edge = _reverse_edge(edge)
-    mesh_length = float(np.sum(np.linalg.norm(np.diff(points, axis=0), axis=1)))
     edge_length = float(cq.Edge(edge).Length())
     length_tolerance = max(tolerance * 10, mesh_length * 0.05)
     if abs(edge_length - mesh_length) > length_tolerance:
@@ -2242,19 +2249,36 @@ def _analytic_face(
     mesh: object,
     tolerance: float,
 ) -> TopoDS_Face | None:
-    # The joint cone/fillet fit validates the shared circular contact on the
-    # source mesh. Preserve that trim instead of rebuilding it as UV chords.
-    if isinstance(model.patch, ConicalPatch) and not model.patch.shared_fillet_trim:
-        patch = model.patch
-        points = np.asarray(mesh.vertices[patch.vertex_indices], dtype=float)
-        if _angular_coverage(points, patch.apex, patch.axis) < math.radians(330):
-            # A clipped cone can have several nearby intersection branches.
-            # Its mesh boundary identifies the intended region in UV space;
-            # a valid wire assembled from 3D intersections may enclose a
-            # different region even when every supporting surface fits well.
-            trimmed = _uv_boundary_face(model, mesh, tolerance)
-            if trimmed is not None:
-                return trimmed
+    patch = model.patch
+    if isinstance(patch, ConicalPatch) and not patch.shared_fillet_trim:
+        nodes = np.asarray(mesh.vertices[patch.vertex_indices], dtype=float)
+        if _angular_coverage(nodes, patch.apex, patch.axis) < math.radians(330):
+            # Independent UV chords can leave a crack along an otherwise exact
+            # shared intersection. Check its bounded domain: on clipped cones
+            # an intersection on the wrong branch can also make a valid face.
+            try:
+                face = _shared_edge_face(model, edges, mesh, tolerance)
+                if face is not None and len(cq.Face(face).Wires()) == len(patch.boundary_loops):
+                    source = mesh.submesh([patch.face_indices], append=True)
+                    fitted = _step_mesh(cq.Face(face), tolerance * 0.25)
+                    limit = tolerance * 4
+                    if all(
+                        np.max(_point_mesh_distances(target, _local_samples(probe))) <= limit
+                        for target, probe in ((source, fitted), (fitted, source))
+                    ):
+                        return face
+            except (RuntimeError, ValueError):
+                pass
+            return _uv_boundary_face(model, mesh, tolerance)
+    return _shared_edge_face(model, edges, mesh, tolerance)
+
+
+def _shared_edge_face(
+    model: _SurfaceModel,
+    edges: list[_TrimEdge],
+    mesh: object,
+    tolerance: float,
+) -> TopoDS_Face | None:
     # A UV-bounded cone band carries a generated periodic p-curve which can
     # become self-intersecting when sewing substitutes its circular borders.
     # Trim cones directly with their canonical shared intersection edges.

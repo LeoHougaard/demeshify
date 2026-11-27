@@ -117,6 +117,44 @@ def test_spherical_cap_retains_curved_surface_across_rotated_pole(tmp_path, cut_
     assert abs(result.shape.Volume() / source.Volume() - 1) < 0.001
 
 
+def test_clipped_cone_sews_to_its_caps_with_shared_circular_arcs(tmp_path) -> None:
+    source = cq.Solid.makeCone(2, 4, 5, angleDegrees=100)
+    path = tmp_path / "sector.stl"
+    source.exportStl(str(path), tolerance=0.005, angularTolerance=0.1, relative=False)
+    result = build_surface_brep(load_mesh(path, path.name))
+    export_surface_brep(result, tmp_path)
+
+    shape = cq.importers.importStep(str(tmp_path / "reconstruction.step")).val()
+    assert shape.isValid() and len(shape.Solids()) == 1
+    cone, = [face for face in shape.Faces() if face.geomType() == "CONE"]
+    assert sorted(edge.geomType() for edge in cone.Edges()) == [
+        "CIRCLE", "CIRCLE", "LINE", "LINE",
+    ]
+    assert shape.Volume() == pytest.approx(source.Volume(), rel=1e-4)
+
+
+@pytest.mark.parametrize(("curve_length", "usable"), [(1.0, True), (1e8, False)])
+def test_intersection_parameters_resolve_the_physical_trim(monkeypatch, curve_length, usable):
+    from OCP.Geom import Geom_BezierCurve
+    from OCP.gp import gp_Pnt
+    from OCP.TColgp import TColgp_Array1OfPnt
+
+    # Both curves contain the same half-millimetre edge. Their [0, 1]
+    # parameter domains assign very different physical lengths to OCCT noise.
+    poles = TColgp_Array1OfPnt(1, 2)
+    poles.SetValue(1, gp_Pnt(0, 0, 0))
+    poles.SetValue(2, gp_Pnt(curve_length, 0, 0))
+    curve = Geom_BezierCurve(poles)
+    intersection = SimpleNamespace(IsDone=lambda: True, NbLines=lambda: 1, Line=lambda _: curve)
+    monkeypatch.setattr(surface_brep, "GeomAPI_IntSS", lambda *_: intersection)
+    model = SimpleNamespace(surface=None)
+    nodes = np.array([[0.25, 0, 0], [0.5, 0, 0], [0.75, 0, 0]])
+
+    edge = surface_brep._intersection_edge(model, model, nodes, 0.001)
+
+    assert (edge is not None) == usable
+
+
 def test_intersected_fillets_create_ten_analytic_trimmed_faces() -> None:
     source = cq.Workplane("XY").box(20, 16, 8).edges("|Z").fillet(2).val()
     vertices, triangles = source.tessellate(0.1, 0.1)
