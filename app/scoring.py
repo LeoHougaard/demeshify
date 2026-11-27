@@ -223,15 +223,21 @@ def score_exported_shape(
 
     step_shape = load_step_shape(directory / "reconstruction.step")
     solids = step_shape.Solids()
-    unowned = unowned_geometry_counts(step_shape)
-    valid_brep = bool(step_shape.isValid() and step_shape.Faces())
-    valid_solid = bool(
-        valid_brep
-        and solids
-        and all(solid.isValid() for solid in solids)
-        and sum(len(solid.Faces()) for solid in solids) == len(step_shape.Faces())
-        and not unowned
-    )
+    face_count = len(step_shape.Faces()) if step_shape.isValid() else 0
+    valid_brep = bool(face_count)
+    if len(solids) == 1 and step_shape.wrapped.IsEqual(solids[0].wrapped):
+        # The validated root owns every subshape, including any cavity shells.
+        unowned = {}
+        valid_solid = valid_brep
+    else:
+        unowned = unowned_geometry_counts(step_shape)
+        valid_solid = bool(
+            valid_brep
+            and solids
+            and all(solid.isValid() for solid in solids)
+            and sum(len(solid.Faces()) for solid in solids) == face_count
+            and not unowned
+        )
     tessellation = max(min(data.diagonal * 0.00005, 0.01), 1e-7)
     candidate_mesh = (
         _step_mesh(step_shape, tessellation)

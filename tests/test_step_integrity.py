@@ -68,6 +68,19 @@ def test_single_root_matching_solid_still_passes(tmp_path, box):
     assert score.unowned_geometry_counts == {}
 
 
+def test_invalid_single_solid_root_fails_validation(tmp_path, box, monkeypatch):
+    data = _source(box, tmp_path)
+    opened = cq.Solid.makeSolid(cq.Shell.makeShell(box.Faces()[:-1]))
+    assert not opened.isValid()
+    monkeypatch.setattr("app.scoring.load_step_shape", lambda path: opened)
+
+    score = score_exported_shape(data, tmp_path)
+
+    assert score.step_solid_count == 1
+    assert not score.valid_brep
+    assert not score.valid_solid
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 def test_extra_step_root_fails_regardless_of_root_order(tmp_path, box, reverse):
     data = _source(box, tmp_path)
