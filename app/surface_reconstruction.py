@@ -190,7 +190,11 @@ def _reconstruct_surfaces_direct(
             f"{result.point_fitted_face_count} residual regions were represented "
             "by B-spline surfaces fitted to STL boundary and interior nodes."
         )
-    if not passed:
+    geometry_verified = (
+        result.valid and result.closed and result.free_edge_count == 0
+        and passes_geometry_gate(score, threshold)
+    )
+    if not passed and not geometry_verified:
         message = (
             "Surface recognition produced a valid fitted B-rep face set, but the "
             "joining experiment is not yet watertight. Closure is not used as a "
@@ -217,6 +221,7 @@ def _reconstruct_surfaces_direct(
         faceted_patch_count=result.faceted_patch_count,
         faceted_face_count=result.faceted_face_count,
         source_mesh_fallback=result.source_mesh_fallback,
+        fallback_geometry_verified=result.faceted_fallback and geometry_verified,
     )
     report = ReconstructionReport(
         id=run_id,
