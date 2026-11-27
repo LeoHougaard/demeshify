@@ -4923,23 +4923,33 @@ def _recover_tangent_cone_fillets(
         for patch_id, edges in borders[torus.patch_id].items():
             other = by_id.get(patch_id)
             if isinstance(other, PlanarPatch):
-                if abs(other.normal @ torus.axis) > math.cos(math.radians(0.5)):
-                    planes.append((other, mesh.vertices[np.unique(edges)]))
+                planes.append((other, edges))
             elif isinstance(other, CylindricalPatch):
                 cylinders.append(other)
                 contact.append(mesh.vertices[np.unique(edges)])
-        if len(planes) != 1 or not cylinders or any(c.patch_id in replaced_ids for c in cylinders):
+        if not planes or not cylinders or any(c.patch_id in replaced_ids for c in cylinders):
             continue
-        plane, rim = planes[0]
-        # All flank fragments must terminate at the same cylindrical datum.
+        # A short toroidal sector can fit its nodes with a tilted axis. Use the
+        # opposite cylinder to select the plane for the joint constrained fit.
         common = set.intersection(*(cylinder_neighbors.get(p.patch_id, set()) for p in cylinders))
-        datums = [by_id[k] for k in common - replaced_ids
-                  if abs(by_id[k].axis @ plane.normal) > math.cos(math.radians(0.5))]
-        if len(datums) != 1:
+        pairs = [
+            (plane, edges, by_id[k])
+            for plane, edges in planes
+            for k in common - replaced_ids
+            if np.linalg.norm(np.cross(by_id[k].axis, plane.normal)) <= 1e-10
+        ]
+        if len(pairs) > 1:
+            pairs = [
+                pair for pair in pairs
+                if abs(pair[0].normal @ torus.axis) > math.cos(math.radians(0.5))
+            ]
+        if len(pairs) != 1:
             continue
+        plane, edges, datum = pairs[0]
+        rim = mesh.vertices[np.unique(edges)]
         proposal = _fit_tangent_cone_fillet(
             mesh, plane, rim, torus, cylinders, np.vstack(contact),
-            tolerance, normal_tolerance, next_cone, datums[0],
+            tolerance, normal_tolerance, next_cone, datum,
         )
         if proposal is None:
             continue
@@ -5089,7 +5099,7 @@ def detect_surface_graph(
     )
     cache = getattr(data, "section_cache", None)
     cache_key = (
-        "surface-graph-v61:"
+        "surface-graph-v62:"
         f"{tolerance:.12g}:"
         f"{normal_tolerance_degrees:.8g}:"
         f"{smooth_angle_degrees:.8g}:"

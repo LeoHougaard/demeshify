@@ -291,3 +291,48 @@ def test_cone_fillet_requires_matching_contact_and_a_straight_meridian(alteratio
     assert np.array_equal(blend.face_indices, blend_faces)
     assert blend.minor_radius == pytest.approx(.5)
     assert max(cone.max_error, blend.max_error) < 1e-10
+
+
+@pytest.mark.parametrize("tilt_datum", [False, True])
+def test_tilted_fillet_seed_uses_opposite_cylinder_to_select_plane(tilt_datum):
+    arc = np.linspace(0, math.atan(2), 17)
+    profile = [(0., 2.5), *zip(.5 * (1 - np.cos(arc)), 3 + .5 * np.sin(arc), strict=True)]
+    h, r = profile[-1]
+    profile.extend([(h + .5, r + .25), (h + 1, r + .5), (h + 2, r + .5)])
+    data, revolution = revolved_source(profile)
+    mesh, axis = data.mesh, revolution.axis
+    rows = np.arange(len(mesh.faces)).reshape(-1, 96)[:, :24]
+    x, y = graph._plane_basis(axis)
+    plane = graph.PlanarPatch(
+        'plane-001', rows[0], np.unique(mesh.faces[rows[0]]), np.zeros(3),
+        axis, x, y, mesh.area_faces[rows[0]].sum(), [], None,
+    )
+    # Independent torus fits on short sectors can tilt despite a well-defined
+    # adjacent cylinder and plane. The joint solve rechecks every source node.
+    seed_axis = np.cos(.03) * axis + np.sin(.03) * x
+    torus = _make_analytic_patch(mesh, graph._AnalyticFit('torus', dict(
+        center=.5 * axis, axis=seed_axis, major_radius=3., minor_radius=.5,
+    ), 0., .01, 0., 0.), rows[1:17].flatten(), 1)
+    cylinders = []
+    for index, (faces, radius, error) in enumerate([
+        (rows[17:19].flatten(), r, .01), (rows[19], r + .5, 0.),
+    ], 1):
+        cylinders.append(_make_analytic_patch(mesh, graph._AnalyticFit('cylinder', dict(
+            origin=np.zeros(3), axis=axis, radius=radius, start=0., end=h + 2,
+        ), 0., error, 0., 0.), faces, index))
+    if tilt_datum:
+        cylinders[-1].axis = seed_axis
+    owners = np.full(len(mesh.faces), '', dtype=object)
+    for patch in (plane, torus, *cylinders):
+        owners[patch.face_indices] = patch.patch_id
+    surface = graph.SurfaceGraph(planar_patches=[plane], cylindrical_patches=cylinders,
+                                 toroidal_patches=[torus], face_patch_ids=owners)
+    graph._recover_tangent_cone_fillets(mesh, surface, 1e-3, 5.)
+    if tilt_datum:
+        assert not surface.conical_patches
+        assert np.all(owners[rows[17:19]] == cylinders[0].patch_id)
+        return
+    assert len(surface.conical_patches) == 1
+    assert surface.conical_patches[0].shared_fillet_trim
+    assert np.all(owners[rows[17:19]] == surface.conical_patches[0].patch_id)
+    assert np.allclose(surface.toroidal_patches[0].axis, axis)
