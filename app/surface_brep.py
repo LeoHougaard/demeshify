@@ -1672,6 +1672,66 @@ def _bounded_periodic_face(
     return None
 
 
+def _cone_with_bore_trims(
+    model: _SurfaceModel, graph: SurfaceGraph, mesh: object, tolerance: float,
+) -> TopoDS_Face | None:
+    """Trim a full cone band where parallel cylindrical bores interrupt an end rim."""
+    patch = model.patch
+    if len(patch.boundary_loops) != 2:
+        return None
+    points = mesh.vertices[patch.vertex_indices]
+    heights = (points - patch.apex) @ patch.axis
+    ends = (heights.min(), heights.max())
+    if sum(np.ptp(loop @ patch.axis) <= tolerance for loop in patch.boundary_loops) != 1:
+        return None
+    boundary = np.vstack(patch.boundary_loops)
+    boundary_heights = (boundary - patch.apex) @ patch.axis
+    covered = (boundary_heights <= ends[0] + tolerance) | (boundary_heights >= ends[1] - tolerance)
+    max_tilt = min(0.01, tolerance / (ends[1] - ends[0]))
+    tools = []
+    for adjacency in graph.adjacency:
+        ids = (adjacency.first_patch_id, adjacency.second_patch_id)
+        if patch.patch_id not in ids:
+            continue
+        curves = np.vstack(adjacency.boundary_curves)
+        axial = (curves - patch.apex) @ patch.axis
+        if any(np.max(np.abs(axial - end)) <= tolerance for end in ends):
+            continue
+        bore = graph.patch(ids[1] if ids[0] == patch.patch_id else ids[0])
+        if not isinstance(bore, CylindricalPatch) or np.linalg.norm(
+            np.cross(bore.axis, patch.axis)
+        ) > max_tilt:
+            return None
+        # Every non-rim border must lie on the cutter and every support node
+        # on the retained side. Proximity alone cannot identify a bore.
+        border_radii = np.linalg.norm(np.cross(curves - bore.origin, bore.axis), axis=1)
+        if np.max(np.abs(border_radii - bore.radius)) > tolerance:
+            return None
+        relative = points - bore.origin
+        if np.min(np.linalg.norm(np.cross(relative, bore.axis), axis=1)) < bore.radius - tolerance:
+            return None
+        boundary_radii = np.linalg.norm(np.cross(boundary - bore.origin, bore.axis), axis=1)
+        covered |= np.abs(boundary_radii - bore.radius) <= tolerance
+        axial = relative @ bore.axis
+        base = bore.origin + (axial.min() - tolerance) * bore.axis
+        tools.append(cq.Solid.makeCylinder(
+            bore.radius, float(np.ptp(axial) + 2 * tolerance), tuple(base), tuple(bore.axis),
+        ))
+    if not tools or not covered.all():
+        return None
+    band = _bounded_periodic_face(model, mesh)
+    if band is None:
+        return None
+    cut = BRepAlgoAPI_Cut(band, cq.Compound.makeCompound(tools).wrapped)
+    if not cut.IsDone():
+        return None
+    faces = cq.Shape.cast(cut.Shape()).Faces()
+    if (len(faces) != 1 or not _usable_face(faces[0].wrapped, tolerance)
+            or not math.isclose(faces[0].Area(), patch.area, rel_tol=0.01)):
+        return None
+    return _orient_face(faces[0].wrapped, patch, mesh)
+
+
 def _spherical_cap_face(
     model: _SurfaceModel,
     mesh: object,
@@ -5008,6 +5068,14 @@ def _build_surface_brep_single(
             continue
         model = models.get(patch.patch_id)
         if model is not None:
+            if isinstance(patch, ConicalPatch):
+                try:
+                    trimmed = _cone_with_bore_trims(model, graph, data.mesh, tolerance)
+                except Exception:
+                    trimmed = None
+                if trimmed is not None:
+                    faces.append(trimmed)
+                    continue
             if isinstance(patch, ToroidalPatch) and patch.boundary_loops:
                 try:
                     face = (

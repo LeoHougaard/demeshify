@@ -83,6 +83,23 @@ def test_build_surface_brep_preserves_elementary_surface_types(
     assert not result.warnings
 
 
+def test_cone_with_interrupting_bores_retains_the_scalloped_rim(tmp_path):
+    stock = cq.Solid.makeCone(4, 2, 2)
+    for offset in (-2.25, 2.25):
+        stock = stock.cut(cq.Solid.makeCylinder(1, 4, (offset, 0, -1)))
+    source = stock.rotate((0, 0, 0), (1, 2, 0), 47)
+    path = tmp_path / "scalloped-rim.stl"
+    source.exportStl(str(path), tolerance=0.003, angularTolerance=0.07, relative=False)
+    result = build_surface_brep(load_mesh(path, path.name))
+
+    assert result.closed and result.valid and result.solid_count == 1
+    assert result.point_fitted_face_count == result.faceted_face_count == 0
+    assert sorted(f.geomType() for f in result.shape.Faces()) == [
+        "CONE", "CYLINDER", "CYLINDER", "PLANE", "PLANE",
+    ]
+    assert result.shape.Volume() == pytest.approx(source.Volume(), rel=0.001)
+
+
 @pytest.mark.parametrize("cut_height", [-7, 7])
 def test_spherical_cap_retains_curved_surface_across_rotated_pole(tmp_path, cut_height):
     sphere = cq.Workplane("XY").sphere(10)

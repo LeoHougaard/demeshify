@@ -4858,7 +4858,7 @@ def _rebalance_tangent_cylinder_torus_boundaries(
 
 def _fit_tangent_cone_fillet(
     mesh: object, plane: PlanarPatch, rim: np.ndarray, torus: ToroidalPatch,
-    cylinders: list[CylindricalPatch], contact: np.ndarray, tolerance: float,
+    flanks: list[CylindricalPatch | SurfaceOfRevolutionPatch], contact: np.ndarray, tolerance: float,
     normal_tolerance: float, index: int, datum: CylindricalPatch,
 ) -> tuple[ConicalPatch, ToroidalPatch] | None:
     """Solve a circular fillet tangent to a plane and a straight conical meridian."""
@@ -4884,7 +4884,7 @@ def _fit_tangent_cone_fillet(
     major = float(rim_radii.mean())
     if np.max(np.abs(rim_radii - major)) > limit:
         return None
-    faces = np.concatenate([patch.face_indices for patch in cylinders])
+    faces = np.concatenate([patch.face_indices for patch in flanks])
     heights, radii = meridian(mesh.vertices[np.unique(mesh.faces[faces])])
     if 1 + np.count_nonzero(np.diff(np.sort(heights)) > limit) < 3:
         return None
@@ -4893,7 +4893,7 @@ def _fit_tangent_cone_fillet(
     if not math.radians(0.5) <= angle <= math.radians(87):
         return None
     rms, maximum = _fit_statistics(radii - (slope * heights + intercept))
-    if maximum > limit or any(maximum >= patch.max_error for patch in cylinders):
+    if maximum > limit or any(maximum >= patch.max_error for patch in flanks):
         return None
     if np.min(slope * heights + intercept) <= tolerance:
         return None
@@ -4947,12 +4947,14 @@ def _recover_tangent_cone_fillets(
     # used later in B-rep sewing need not describe the same trimmed boundary.
     borders = {patch.patch_id: {} for patch in graph.toroidal_patches}
     cylinder_ids = {patch.patch_id for patch in graph.cylindrical_patches}
+    flank_ids = cylinder_ids | {patch.patch_id for patch in graph.revolution_patches}
     cylinder_neighbors: dict[str, set[str]] = {}
     owners = graph.face_patch_ids[mesh.face_adjacency]
     boundary = owners[:, 0] != owners[:, 1]
     for (a, b), edge in zip(owners[boundary], mesh.face_adjacency_edges[boundary], strict=True):
-        if a in cylinder_ids and b in cylinder_ids:
+        if a in flank_ids and b in cylinder_ids:
             cylinder_neighbors.setdefault(a, set()).add(b)
+        if b in flank_ids and a in cylinder_ids:
             cylinder_neighbors.setdefault(b, set()).add(a)
         if a in borders:
             borders[a].setdefault(b, []).append(edge)
@@ -4963,19 +4965,19 @@ def _recover_tangent_cone_fillets(
     next_cone = max((int(p.patch_id.split("-")[-1]) for p in graph.conical_patches), default=0) + 1
     replaced_ids: set[str] = set()
     for i, torus in enumerate(graph.toroidal_patches):
-        planes, cylinders, contact = [], [], []
+        planes, flanks, contact = [], [], []
         for patch_id, edges in borders[torus.patch_id].items():
             other = by_id.get(patch_id)
             if isinstance(other, PlanarPatch):
                 planes.append((other, edges))
-            elif isinstance(other, CylindricalPatch):
-                cylinders.append(other)
+            elif isinstance(other, (CylindricalPatch, SurfaceOfRevolutionPatch)):
+                flanks.append(other)
                 contact.append(mesh.vertices[np.unique(edges)])
-        if not planes or not cylinders or any(c.patch_id in replaced_ids for c in cylinders):
+        if not planes or not flanks or any(c.patch_id in replaced_ids for c in flanks):
             continue
         # A short toroidal sector can fit its nodes with a tilted axis. Use the
         # opposite cylinder to select the plane for the joint constrained fit.
-        common = set.intersection(*(cylinder_neighbors.get(p.patch_id, set()) for p in cylinders))
+        common = set.intersection(*(cylinder_neighbors.get(p.patch_id, set()) for p in flanks))
         pairs = [
             (plane, edges, by_id[k])
             for plane, edges in planes
@@ -4992,20 +4994,28 @@ def _recover_tangent_cone_fillets(
         plane, edges, datum = pairs[0]
         rim = mesh.vertices[np.unique(edges)]
         proposal = _fit_tangent_cone_fillet(
-            mesh, plane, rim, torus, cylinders, np.vstack(contact),
+            mesh, plane, rim, torus, flanks, np.vstack(contact),
             tolerance, normal_tolerance, next_cone, datum,
         )
         if proposal is None:
             continue
         cone, refined = proposal
-        if len(cone.boundary_loops) != 1:
+        # A complete revolved flank has two end rims. The original cylindrical
+        # strip case describes an angular sector with one perimeter.
+        if any(isinstance(flank, SurfaceOfRevolutionPatch) for flank in flanks):
+            if len(flanks) != 1 or len(cone.boundary_loops) != 2:
+                continue
+        elif len(cone.boundary_loops) != 1:
             continue
         graph.toroidal_patches[i] = refined
         graph.conical_patches.append(cone)
         graph.face_patch_ids[cone.face_indices] = cone.patch_id
-        replaced_ids.update(c.patch_id for c in cylinders)
+        replaced_ids.update(c.patch_id for c in flanks)
         next_cone += 1
     if replaced_ids:
+        graph.revolution_patches = [
+            p for p in graph.revolution_patches if p.patch_id not in replaced_ids
+        ]
         graph.cylindrical_patches = [
             p for p in graph.cylindrical_patches if p.patch_id not in replaced_ids
         ]

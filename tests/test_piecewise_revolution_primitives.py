@@ -294,14 +294,17 @@ def test_cone_fillet_requires_matching_contact_and_a_straight_meridian(alteratio
 
 
 @pytest.mark.parametrize("tilt_datum", [False, True])
-def test_tilted_fillet_seed_uses_opposite_cylinder_to_select_plane(tilt_datum):
+@pytest.mark.parametrize("annular", [False, True])
+def test_tilted_fillet_seed_uses_opposite_cylinder_to_select_plane(tilt_datum, annular):
     arc = np.linspace(0, math.atan(2), 17)
     profile = [(0., 2.5), *zip(.5 * (1 - np.cos(arc)), 3 + .5 * np.sin(arc), strict=True)]
     h, r = profile[-1]
     profile.extend([(h + .5, r + .25), (h + 1, r + .5), (h + 2, r + .5)])
     data, revolution = revolved_source(profile)
     mesh, axis = data.mesh, revolution.axis
-    rows = np.arange(len(mesh.faces)).reshape(-1, 96)[:, :24]
+    rows = np.arange(len(mesh.faces)).reshape(-1, 96)
+    if not annular:
+        rows = rows[:, :24]
     x, y = graph._plane_basis(axis)
     plane = graph.PlanarPatch(
         'plane-001', rows[0], np.unique(mesh.faces[rows[0]]), np.zeros(3),
@@ -323,16 +326,26 @@ def test_tilted_fillet_seed_uses_opposite_cylinder_to_select_plane(tilt_datum):
     if tilt_datum:
         cylinders[-1].axis = seed_axis
     owners = np.full(len(mesh.faces), '', dtype=object)
-    for patch in (plane, torus, *cylinders):
+    revolutions = []
+    if annular:
+        flank = cylinders.pop(0)
+        revolutions.append(replace(
+            revolution, face_indices=flank.face_indices, vertex_indices=flank.vertex_indices,
+            boundary_loops=flank.boundary_loops, max_error=flank.max_error,
+        ))
+    for patch in (plane, torus, *cylinders, *revolutions):
         owners[patch.face_indices] = patch.patch_id
     surface = graph.SurfaceGraph(planar_patches=[plane], cylindrical_patches=cylinders,
-                                 toroidal_patches=[torus], face_patch_ids=owners)
+                                 toroidal_patches=[torus], revolution_patches=revolutions,
+                                 face_patch_ids=owners)
     graph._recover_tangent_cone_fillets(mesh, surface, 1e-3, 5.)
     if tilt_datum:
         assert not surface.conical_patches
-        assert np.all(owners[rows[17:19]] == cylinders[0].patch_id)
+        expected = revolutions[0] if annular else cylinders[0]
+        assert np.all(owners[rows[17:19]] == expected.patch_id)
         return
     assert len(surface.conical_patches) == 1
+    assert not surface.revolution_patches
     assert surface.conical_patches[0].shared_fillet_trim
     assert np.all(owners[rows[17:19]] == surface.conical_patches[0].patch_id)
     assert np.allclose(surface.toroidal_patches[0].axis, axis)
