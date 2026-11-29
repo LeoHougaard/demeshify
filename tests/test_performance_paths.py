@@ -21,6 +21,9 @@ from app.ray_contains import point_containment
 linux_only = pytest.mark.skipif(
     not sys.platform.startswith("linux"), reason="the worker is forked only on Linux"
 )
+posix_only = pytest.mark.skipif(
+    sys.platform == "win32", reason="Windows starts every job in a fresh interpreter"
+)
 
 
 def _meshes():
@@ -198,6 +201,7 @@ def test_fork_is_refused_when_other_threads_exist(monkeypatch):
     assert not surface_reconstruction._can_fork_worker()
 
 
+@posix_only
 def test_standby_worker_serves_one_job_with_identical_results(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "RUNS", tmp_path)
     jobs.reset_job_system()
@@ -229,6 +233,7 @@ def test_standby_worker_serves_one_job_with_identical_results(tmp_path, monkeypa
     assert jobs._STANDBY is None
 
 
+@posix_only
 def test_standby_worker_is_not_used_for_a_different_environment(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "RUNS", tmp_path / "first")
     jobs.reset_job_system()
@@ -281,3 +286,21 @@ def test_inspected_step_identity_includes_the_full_contents(tmp_path):
     cq.exporters.export(cq.Workplane("XY").box(3, 2, 1), str(path))
     digest = hashlib.sha256(path.read_bytes()).digest()
     assert step._step_identity(path) == (str(path.resolve()), digest)
+
+
+@posix_only
+def test_no_standby_worker_is_registered_after_shutdown(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "RUNS", tmp_path)
+    jobs.reset_job_system()
+    try:
+        jobs.enable_standby_worker()
+        standby = jobs._STANDBY[1]
+        jobs.terminate_job_processes()
+        assert jobs._STANDBY is None
+        assert standby.wait(timeout=30) is not None
+        # A job finishing during shutdown must not start a replacement.
+        jobs._start_standby()
+        assert jobs._STANDBY is None
+    finally:
+        jobs.enable_standby_worker(False)
+        jobs.reset_job_system()

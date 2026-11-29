@@ -105,7 +105,13 @@ def enable_standby_worker(enabled: bool = True) -> None:
     """
 
     global _STANDBY_ENABLED
-    _STANDBY_ENABLED = bool(enabled and os.environ.get("STL_TO_STEP_WARM_WORKER", "1") != "0")
+    _STANDBY_ENABLED = bool(
+        enabled
+        # The stream handover is exercised on Linux and macOS; Windows keeps
+        # starting each job in a fresh interpreter.
+        and sys.platform != "win32"
+        and os.environ.get("STL_TO_STEP_WARM_WORKER", "1") != "0"
+    )
     if _STANDBY_ENABLED:
         _start_standby()
     else:
@@ -142,8 +148,9 @@ def _start_standby() -> None:
         )
     except OSError:
         return
-    with _STANDBY_LOCK:
-        if _STANDBY is None and _STANDBY_ENABLED:
+    with _ACTIVE_PROCESSES_LOCK, _STANDBY_LOCK:
+        # Shutdown may have swept the standby slot while this one started.
+        if _STANDBY is None and _STANDBY_ENABLED and not _SHUTDOWN:
             _STANDBY = (key, process)
             return
     _terminate_process(process)
