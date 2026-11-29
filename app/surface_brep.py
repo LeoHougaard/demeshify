@@ -104,7 +104,7 @@ from shapely.geometry import LineString
 
 from .mesh import MeshData, closed_shell_topology, containment_parents, shell_depths
 from .scoring import _local_samples, _point_mesh_distances, _step_mesh
-from .step import load_step_shape, unowned_geometry_counts
+from .step import load_step_shape, offer_inspected_step, unowned_geometry_counts
 from .step_preview import DegeneratePreviewTriangle, export_stl_preview
 from .surface_graph import (
     ConicalPatch,
@@ -198,6 +198,8 @@ def _valid_face_with_minimum_area(face: TopoDS_Face, minimum_area: float) -> boo
     try:
         wrapped = cq.Face(face)
         area = float(wrapped.Area())
+        # CadQuery's ``Shape.isValid`` is exactly ``BRepCheck_Analyzer(shape)
+        # .IsValid()``. One analysis gives the same answer at half the cost.
         return bool(
             BRepCheck_Analyzer(face).IsValid()
             and math.isfinite(area)
@@ -5803,6 +5805,7 @@ def export_surface_brep(
         opt={"write_pcurves": not result.source_mesh_fallback},
     )
     roundtrip = None
+    inspected = False
     if result.closed and verify_roundtrip:
         try:
             roundtrip = load_step_shape(step_path)
@@ -5812,6 +5815,8 @@ def export_surface_brep(
                 and len(roundtrip.Solids()) == result.solid_count
                 and not unowned_geometry_counts(roundtrip)
             )
+            # Only read so far; the delivered STEP is unchanged if it passed.
+            inspected = exchange_valid
         except Exception:
             exchange_valid = False
         if not exchange_valid and roundtrip is not None and result.solid_count == 1:
@@ -5865,6 +5870,9 @@ def export_surface_brep(
             parallel=False,
         ):
             raise ValueError("Could not write reconstructed STL preview")
+    if inspected:
+        # Verification reads this STEP next; skip parsing the same bytes again.
+        offer_inspected_step(step_path, roundtrip)
     (directory / "surface_graph.json").write_text(
         json.dumps(
             surface_graph_json(

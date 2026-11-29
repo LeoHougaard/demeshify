@@ -1,3 +1,4 @@
+import hashlib
 from pathlib import Path
 
 import cadquery as cq
@@ -31,9 +32,43 @@ def triangulation_arrays(
     return points.reshape(-1, 3), triangles.reshape(-1, 3)
 
 
+# One parsed STEP that its reader has only inspected (validity, topology
+# counts), offered once to the next reader of the same bytes. Parsing dense
+# faceted STEP files takes seconds and is deterministic, so this is the shape
+# a second parse would return.
+_INSPECTED_STEP: tuple[str, bytes, cq.Shape] | None = None
+
+
+def _step_identity(path: Path) -> tuple[str, bytes]:
+    resolved = Path(path).resolve()
+    return str(resolved), hashlib.sha256(resolved.read_bytes()).digest()
+
+
+def offer_inspected_step(path: Path, shape: cq.Shape) -> None:
+    """Let the next ``load_step_shape(path)`` reuse an unmodified parse once.
+
+    Only pass a shape returned by ``load_step_shape(path)`` that has been read
+    but not meshed, edited or used as a modelling argument since.
+    """
+
+    global _INSPECTED_STEP
+    try:
+        _INSPECTED_STEP = (*_step_identity(path), shape)
+    except OSError:
+        _INSPECTED_STEP = None
+
+
 def load_step_shape(path: Path) -> cq.Shape:
     """Read every transfer root without discarding or merging its geometry."""
 
+    global _INSPECTED_STEP
+    offered, _INSPECTED_STEP = _INSPECTED_STEP, None
+    if offered is not None:
+        try:
+            if _step_identity(path) == offered[:2]:
+                return offered[2]
+        except OSError:
+            pass
     roots = cq.importers.importStep(str(path)).vals()
     if not roots:
         raise ValueError("The STEP contains no transferred geometry")
