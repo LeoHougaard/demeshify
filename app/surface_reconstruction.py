@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -437,9 +438,41 @@ def _can_fork_worker() -> bool:
     ):
         return False
     try:
-        return len(os.listdir("/proc/self/task")) == 1
+        if len(os.listdir("/proc/self/task")) != 1:
+            return False
     except OSError:
         return False
+    return _step_writer_is_pristine()
+
+
+def _step_writer_is_pristine() -> bool:
+    """Whether this process has not written a STEP file yet.
+
+    OCCT names each written STEP product "Open CASCADE STEP translator <version>
+    <n>", where n counts STEP writes in the process. A fresh worker starts at
+    one; a forked worker continues its parent's count. Probe the count in a
+    throwaway fork so that the real worker only forks when its STEP files
+    would be byte-identical to a fresh interpreter's.
+    """
+
+    pid = os.fork()
+    if pid == 0:  # pragma: no cover - exercised in the forked probe
+        code = 1
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+            os.dup2(1, 2)
+            import cadquery as cq
+
+            with tempfile.TemporaryDirectory(prefix="step-probe-") as directory:
+                path = Path(directory) / "probe.step"
+                cq.Workplane("XY").box(1, 1, 1).val().exportStep(str(path))
+                if re.search(rb"PRODUCT\('Open CASCADE STEP translator \S+ 1'", path.read_bytes()):
+                    code = 0
+        except BaseException:
+            pass
+        os._exit(code)
+    _, status = os.waitpid(pid, 0)
+    return os.waitstatus_to_exitcode(status) == 0
 
 
 def _read_capture(stream) -> str:
@@ -468,6 +501,12 @@ def _run_forked_worker(command: list[str], *, cwd: Path, timeout: float) -> Simp
             try:
                 os.dup2(stdout.fileno(), 1)
                 os.dup2(stderr.fileno(), 2)
+                # Write where a fresh interpreter would, even if this process
+                # had replaced ``sys.stdout`` or ``sys.stderr``.
+                sys.stdout = open(1, "w", encoding="utf-8", closefd=False)  # noqa: SIM115
+                sys.stderr = open(  # noqa: SIM115
+                    2, "w", encoding="utf-8", errors="backslashreplace", closefd=False,
+                )
                 os.chdir(cwd)
                 from .surface_worker import main as worker_main
 
