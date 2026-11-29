@@ -160,6 +160,10 @@ class _CanonicalVertex:
     tolerance: float
 
 
+class DenseFacetingAbort(RuntimeError):
+    """The full-resolution B-rep would need more per-triangle facets than allowed."""
+
+
 @dataclass(slots=True)
 class SurfaceBRepResult:
     shape: cq.Shape
@@ -4784,6 +4788,7 @@ def _closed_component_brep(
     data: MeshData,
     progress_callback: Callable[[str], None] | None,
     trimming_tolerance_scale: float = 1.0,
+    facet_budget: int | None = None,
 ) -> SurfaceBRepResult | None:
     components = trimesh.graph.connected_components(
         data.mesh.face_adjacency, nodes=np.arange(len(data.mesh.faces)), min_len=1
@@ -4828,8 +4833,12 @@ def _closed_component_brep(
         local = replace(
             data, mesh=mesh, section_cache={}, shell_face_indices=None, shell_parents=None,
         )
+        remaining = None
+        if facet_budget is not None:
+            # One budget for the whole model, shared across its bodies.
+            remaining = facet_budget - sum(result.faceted_face_count for result in results)
         result = _build_surface_brep_single(
-            local, progress_callback, trimming_tolerance_scale,
+            local, progress_callback, trimming_tolerance_scale, remaining,
         )
         prefix = f"body-{index + 1}:"
         for patch in result.graph.patches:
@@ -4980,12 +4989,24 @@ def build_surface_brep(
     progress_callback: Callable[[str], None] | None = None,
     *,
     trimming_tolerance_scale: float = 1.0,
+    facet_budget: int | None = None,
 ) -> SurfaceBRepResult:
+    """Build the fitted B-rep.
+
+    ``facet_budget`` limits how many source triangles may be retained as
+    individual B-rep facets. Exceeding it raises ``DenseFacetingAbort`` before
+    the expensive facet construction, sewing and healing of that region.
+    """
+
     result = None
     if isinstance(data, MeshData) and data.mesh.body_count > 1 and data.mesh.is_watertight:
-        result = _closed_component_brep(data, progress_callback, trimming_tolerance_scale)
+        result = _closed_component_brep(
+            data, progress_callback, trimming_tolerance_scale, facet_budget,
+        )
     if result is None:
-        result = _build_surface_brep_single(data, progress_callback, trimming_tolerance_scale)
+        result = _build_surface_brep_single(
+            data, progress_callback, trimming_tolerance_scale, facet_budget,
+        )
     if (
         result.closed
         and getattr(getattr(data, "report", None), "cavity_shell_count", 0)
@@ -5004,6 +5025,7 @@ def _build_surface_brep_single(
     data: MeshData,
     progress_callback: Callable[[str], None] | None = None,
     trimming_tolerance_scale: float = 1.0,
+    facet_budget: int | None = None,
 ) -> SurfaceBRepResult:
     graph = detect_surface_graph(data)
     if progress_callback is not None:
@@ -5099,8 +5121,16 @@ def _build_surface_brep_single(
                 f"surface_face_unfitted patch={patch.patch_id} kind={patch.kind}" + details
             )
 
+    def check_facet_budget(additional: int) -> None:
+        if facet_budget is not None and faceted_face_count + additional > facet_budget:
+            raise DenseFacetingAbort(
+                f"retaining {faceted_face_count + additional:,} source triangles as facets "
+                f"exceeds the {facet_budget:,}-facet budget"
+            )
+
     def add_faceted_or_mark(patch: SurfacePatch) -> bool:
         nonlocal faceted_face_count, faceted_patch_count
+        check_facet_budget(len(patch.face_indices))
         try:
             faceted = _faceted_residual_faces(
                 patch,
@@ -5289,6 +5319,7 @@ def _build_surface_brep_single(
                                 f"faces={len(planar_faces)}"
                             )
                         continue
+                    check_facet_budget(len(planar_faces))
                     faces.extend(planar_faces)
                     # Retaining source triangles is still a fallback, even
                     # when every triangle lies on a recognized plane. Keep

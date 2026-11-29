@@ -5,7 +5,11 @@ import os
 import sys
 from pathlib import Path
 
-from .surface_reconstruction import _reconstruct_surfaces_direct
+from .surface_brep import DenseFacetingAbort
+from .surface_reconstruction import (
+    DENSE_FACETING_EXIT_CODE,
+    _reconstruct_surfaces_direct,
+)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -23,13 +27,17 @@ def main(argv: list[str] | None = None) -> None:
         with arguments.progress_path.open("a", encoding="utf-8") as stream:
             stream.write(label.replace("\n", " ") + "\n")
 
-    _reconstruct_surfaces_direct(
-        arguments.run_id,
-        arguments.stl_path,
-        arguments.original_name,
-        arguments.input_units,
-        update,
-    )
+    try:
+        _reconstruct_surfaces_direct(
+            arguments.run_id,
+            arguments.stl_path,
+            arguments.original_name,
+            arguments.input_units,
+            update,
+        )
+    except DenseFacetingAbort as exc:
+        print(f"Stopped at the facet budget: {exc}", file=sys.stderr, flush=True)
+        raise SystemExit(DENSE_FACETING_EXIT_CODE) from None
 
 
 if __name__ == "__main__":

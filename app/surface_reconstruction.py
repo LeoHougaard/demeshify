@@ -24,6 +24,7 @@ from .schemas import ReconstructionReport, SurfaceBRepReport
 from .scoring import _local_samples, _point_mesh_distances, score_exported_shape
 from .storage import atomic_write_text
 from .surface_brep import (
+    DenseFacetingAbort,
     build_bore_topology_brep,
     build_faceted_brep,
     build_planar_topology_brep,
@@ -79,6 +80,140 @@ def _preserve_analytic_diagnostic(directory: Path) -> None:
             source.replace(directory / diagnostic_name)
 
 
+# Dense regions that fail recognition are retained as one B-rep face per
+# source triangle. OCCT sews, heals, checks and exchanges those superlinearly:
+# above roughly this many facets the analytic attempt ran into its one-hour
+# deadline before recovering a faceted solid anyway. Inputs with fewer
+# triangles than the budget can never reach it.
+FACET_BUDGET = 30_000
+# A model that would exceed the budget is next fitted on simplified copies,
+# coarsest first: dense near-flat strips that defeat recognition at full
+# resolution merge back into recognizable surfaces, and a copy that loses a
+# small feature fails full-resolution verification and yields to a finer one.
+WORKING_MESH_TRIANGLES = (15_000, 60_000)
+# Exit code of an analytic worker that stopped at the facet budget.
+DENSE_FACETING_EXIT_CODE = 3
+
+
+def _reconstruct_on_working_mesh(
+    run_id: str,
+    stl_path: Path,
+    original_name: str,
+    data: MeshData,
+    update: Callable[[str], None],
+    started: float,
+) -> ReconstructionReport | None:
+    """Fit surfaces to simplified copies; accept only a strict pass on the full input.
+
+    Used once a dense model has exceeded the facet budget. Each working mesh
+    only proposes a model: its STEP is verified against the full-resolution
+    input with the unchanged acceptance gates, and anything short of a
+    complete, non-faceted, watertight solid is discarded.
+    """
+
+    if not data.report.watertight:
+        return None
+    for target in WORKING_MESH_TRIANGLES:
+        if target > len(data.mesh.faces) // 2:
+            break
+        report = _reconstruct_on_working_mesh_once(
+            run_id, stl_path, original_name, data, update, started, target,
+        )
+        if report is not None:
+            return report
+    return None
+
+
+def _reconstruct_on_working_mesh_once(
+    run_id: str,
+    stl_path: Path,
+    original_name: str,
+    data: MeshData,
+    update: Callable[[str], None],
+    started: float,
+    target: int,
+) -> ReconstructionReport | None:
+    update(f"working_mesh_start triangles={len(data.mesh.faces)} target={target}")
+    try:
+        vertices, faces, _, _ = pcu.decimate_triangle_mesh(
+            np.asarray(data.mesh.vertices, dtype=np.float64),
+            np.asarray(data.mesh.faces, dtype=np.int32),
+            target,
+        )
+        working_mesh = trimesh.Trimesh(vertices, faces, process=True)
+    except (RuntimeError, ValueError, AttributeError):
+        return None
+    source_volume = abs(float(data.mesh.volume))
+    if (
+        not working_mesh.is_watertight
+        or not working_mesh.is_winding_consistent
+        or working_mesh.body_count != data.report.body_count
+        or abs(abs(float(working_mesh.volume)) - source_volume) > source_volume * 0.02
+    ):
+        update("working_mesh_rejected reason=topology")
+        return None
+    threshold = _acceptance_threshold(data.diagonal)
+    directory = stl_path.parent
+    with tempfile.TemporaryDirectory(dir=directory, prefix="working-mesh-") as temporary:
+        working = Path(temporary)
+        working_stl = working / "input.stl"
+        working_mesh.export(working_stl)
+        try:
+            proposal = _reconstruct_surfaces_direct(
+                run_id, working_stl, original_name, "mm",
+                lambda label: update(f"working_mesh {label}"),
+                working_mesh_attempt=True,
+            )
+            if proposal is None:
+                update("working_mesh_rejected reason=not_a_complete_solid")
+                return None
+            surface = proposal.surface
+            if proposal.status != "complete" or surface is None or not (
+                surface.closed and surface.free_edge_count == 0
+                and not surface.faceted_fallback and not surface.source_mesh_fallback
+            ):
+                update(f"working_mesh_rejected reason=status:{proposal.status}")
+                return None
+            update("working_mesh_verification_start")
+            score = score_exported_shape(data, working, require_solid=True)
+        except Exception:
+            update("working_mesh_rejected reason=error")
+            return None
+        if not passes_geometry_gate(score, threshold):
+            update("working_mesh_rejected reason=full_resolution_verification")
+            return None
+        for name in ("reconstruction.step", "reconstruction.stl", "surface_graph.json"):
+            shutil.copy2(working / name, directory / name)
+        working_data_warnings = set(mesh_warnings(load_mesh(working_stl, original_name, "mm")))
+    warnings = [
+        *mesh_warnings(data),
+        *(warning for warning in proposal.warnings
+          if warning not in working_data_warnings
+          and not warning.startswith("Verification:")),
+        f"Surfaces were fitted to a {len(working_mesh.faces):,}-triangle simplification of "
+        f"the {len(data.mesh.faces):,}-triangle input. Verification compared the STEP "
+        "with the full-resolution input.",
+        *verification_warnings(score, threshold),
+    ]
+    report = ReconstructionReport(
+        id=run_id,
+        status="complete",
+        engine="surface_brep",
+        mesh=data.report,
+        plan=None,
+        surface=surface,
+        score=score,
+        warnings=warnings,
+        elapsed_seconds=time.perf_counter() - started,
+    )
+    atomic_write_text(directory / "report.json", report.model_dump_json(indent=2))
+    update(
+        f"surface_reconstruction_complete surfaces={surface.recognized_surface_count} "
+        "working_mesh=accepted preview=reconstruction.stl"
+    )
+    return report
+
+
 def _reconstruct_surfaces_direct(
     run_id: str,
     stl_path: Path,
@@ -87,8 +222,17 @@ def _reconstruct_surfaces_direct(
     progress_callback: Callable[[str], None] | None = None,
     *,
     browser_recovery: bool = False,
-) -> ReconstructionReport:
-    """Recover, trim, sew, and verify a surface-based OpenCascade solid."""
+    working_mesh_attempt: bool = False,
+) -> ReconstructionReport | None:
+    """Recover, trim, sew, and verify a surface-based OpenCascade solid.
+
+    ``working_mesh_attempt`` marks a simplified proposal for a dense input. It
+    returns None as soon as it cannot produce a complete fitted solid, and never
+    tries a further simplification itself.
+
+    Raises ``DenseFacetingAbort`` when a dense model would exceed the facet
+    budget and its simplified working mesh did not yield a verified solid.
+    """
 
     started = time.perf_counter()
 
@@ -135,7 +279,22 @@ def _reconstruct_surfaces_direct(
         # A failed alternate construction leaves the ordinary fitter available.
         pass
     if result is None:
-        result = build_surface_brep(data, update)
+        budget = (
+            FACET_BUDGET
+            if not browser_recovery and len(data.mesh.faces) > FACET_BUDGET else None
+        )
+        try:
+            result = build_surface_brep(data, update, facet_budget=budget)
+        except DenseFacetingAbort as exc:
+            update(f"surface_dense_faceting_stopped {exc}")
+            if working_mesh_attempt:
+                return None
+            simplified = _reconstruct_on_working_mesh(
+                run_id, stl_path, original_name, data, update, started,
+            )
+            if simplified is not None:
+                return simplified
+            raise
         if not result.closed and result.graph.cylindrical_patches and result.graph.conical_patches:
             try:
                 from .creased_solid import recover_creased_solid
@@ -148,6 +307,12 @@ def _reconstruct_surfaces_direct(
                         update("surface_partition_verified")
             except Exception:
                 pass
+        if working_mesh_attempt and score is None and not (
+            result.valid and result.closed and result.free_edge_count == 0
+            and not result.faceted_fallback and not result.source_mesh_fallback
+        ):
+            # Only a complete fitted solid is useful as a proposal.
+            return None
         # Retain a supported bore on a closed carrier before scoring open diagnostics.
         if not result.closed and result.graph.freeform_patches and result.graph.cylindrical_patches:
             try:
@@ -625,6 +790,12 @@ def reconstruct_surfaces(
             "the isolated analytic worker terminated unexpectedly "
             f"(exit code {completed.returncode})"
         )
+        if completed.returncode == DENSE_FACETING_EXIT_CODE:
+            reason = (
+                f"the full-resolution model would have kept more than {FACET_BUDGET:,} "
+                "source triangles as individual facets, and fitting a simplified copy "
+                "did not produce a verified CAD solid"
+            )
     for name, output in (
         ("surface-worker.stdout.log", worker_stdout),
         ("surface-worker.stderr.log", worker_stderr),

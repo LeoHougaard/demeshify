@@ -359,6 +359,23 @@ def _edge_chains(edges: np.ndarray) -> list[np.ndarray]:
     return simple_chains
 
 
+
+def _adjacency_rows_within(mesh: object, faces: set[int]) -> np.ndarray:
+    """Face-adjacency rows whose two faces both lie in ``faces``, in mesh order.
+
+    Equivalent to scanning every row and keeping those with both faces in the
+    set, without a Python-level pass over the whole mesh for each region.
+    """
+
+    adjacency = np.asarray(mesh.face_adjacency, dtype=np.int64)
+    member = np.zeros(len(mesh.faces), dtype=bool)
+    if faces:
+        member[np.fromiter(faces, dtype=np.int64, count=len(faces))] = True
+    if not len(adjacency):
+        return adjacency.reshape((0, 2))
+    return adjacency[member[adjacency[:, 0]] & member[adjacency[:, 1]]]
+
+
 def _boundary_loops(mesh: object, face_indices: np.ndarray) -> list[np.ndarray]:
     faces = np.asarray(mesh.faces[face_indices], dtype=np.int64)
     if len(faces) == 0:
@@ -416,6 +433,42 @@ def _point_to_polyline_distances(
         projected = start + parameters[:, None] * vector
         distances = np.minimum(distances, np.linalg.norm(points - projected, axis=1))
     return distances
+
+
+
+def _points_near_polyline(
+    points: np.ndarray,
+    polyline: np.ndarray,
+    limit: float,
+) -> np.ndarray:
+    """``_point_to_polyline_distances(points, polyline) <= limit``, skipping far segments.
+
+    A segment whose bounding box is farther than ``limit`` from the points'
+    bounding box along some axis is farther than ``limit`` from every point,
+    so it cannot change the result. The margin covers rounding in the
+    distances; every remaining segment is evaluated exactly as before.
+    """
+
+    if len(points) == 0 or len(polyline) < 2:
+        return _point_to_polyline_distances(points, polyline) <= limit
+    starts, ends = polyline[:-1], polyline[1:]
+    low = np.minimum(starts, ends)
+    high = np.maximum(starts, ends)
+    point_low, point_high = points.min(axis=0), points.max(axis=0)
+    scale = 1.0 + float(max(np.max(np.abs(points)), np.max(np.abs(polyline))))
+    reach = limit + 1e-9 * scale
+    near = np.all((low <= point_high + reach) & (high >= point_low - reach), axis=1)
+    if near.all():
+        return _point_to_polyline_distances(points, polyline) <= limit
+    near_points = np.zeros(len(points), dtype=bool)
+    # Evaluate each maximal run of nearby segments as its own polyline, which
+    # visits exactly those segments with the original arithmetic.
+    kept = np.flatnonzero(near)
+    for run in np.split(kept, np.flatnonzero(np.diff(kept) != 1) + 1):
+        if len(run):
+            segment_points = polyline[run[0]:run[-1] + 2]
+            near_points |= _point_to_polyline_distances(points, segment_points) <= limit
+    return near_points
 
 
 def _ordered_cloud_path(
@@ -2129,39 +2182,41 @@ def _smooth_components(
     available: np.ndarray,
     smooth_angle_degrees: float,
 ) -> list[np.ndarray]:
+    """Connected groups of available faces joined across smooth edges.
+
+    Groups are ordered by their lowest face index and list their faces in
+    ascending order. Only rows between two available faces are examined, so
+    the cost follows the selection rather than the whole mesh; callers ask for
+    many small selections of dense models.
+    """
+
     adjacency = np.asarray(mesh.face_adjacency, dtype=np.int64)
     if len(adjacency) == 0:
         return [np.flatnonzero(available)] if np.any(available) else []
-    normals = np.asarray(mesh.face_normals, dtype=float)
-    normal_alignment = np.einsum(
-        "ij,ij->i",
-        normals[adjacency[:, 0]],
-        normals[adjacency[:, 1]],
-    )
-    smooth = normal_alignment >= math.cos(math.radians(smooth_angle_degrees))
-    smooth &= available[adjacency[:, 0]] & available[adjacency[:, 1]]
-    edges = adjacency[smooth]
-    rows = (
-        np.concatenate((edges[:, 0], edges[:, 1]))
-        if len(edges)
-        else np.empty(0, dtype=np.int64)
-    )
-    columns = (
-        np.concatenate((edges[:, 1], edges[:, 0]))
-        if len(edges)
-        else np.empty(0, dtype=np.int64)
-    )
-    graph = coo_matrix(
-        (np.ones(len(rows), dtype=np.uint8), (rows, columns)),
-        shape=(len(mesh.faces), len(mesh.faces)),
-    )
-    _, labels = connected_components(graph, directed=False)
     selected = np.flatnonzero(available)
     if len(selected) == 0:
         return []
-    order = np.argsort(labels[selected], kind="stable")
+    candidates = adjacency[available[adjacency[:, 0]] & available[adjacency[:, 1]]]
+    normals = np.asarray(mesh.face_normals, dtype=float)
+    normal_alignment = np.einsum(
+        "ij,ij->i",
+        normals[candidates[:, 0]],
+        normals[candidates[:, 1]],
+    )
+    edges = candidates[normal_alignment >= math.cos(math.radians(smooth_angle_degrees))]
+    # Number the selected faces in ascending order. Connected-component labels
+    # then increase with each group's lowest face index, as on the full graph.
+    local = np.searchsorted(selected, edges) if len(edges) else np.empty((0, 2), np.int64)
+    rows = np.concatenate((local[:, 0], local[:, 1]))
+    columns = np.concatenate((local[:, 1], local[:, 0]))
+    graph = coo_matrix(
+        (np.ones(len(rows), dtype=np.uint8), (rows, columns)),
+        shape=(len(selected), len(selected)),
+    )
+    _, labels = connected_components(graph, directed=False)
+    order = np.argsort(labels, kind="stable")
     ordered = selected[order]
-    ordered_labels = labels[ordered]
+    ordered_labels = labels[order]
     return [
         np.asarray(component, dtype=np.int64)
         for component in np.split(
@@ -2255,11 +2310,9 @@ def _bounded_connected_charts(
         return [np.asarray(face_indices, dtype=np.int64)]
     remaining = set(int(index) for index in face_indices)
     adjacency: dict[int, list[int]] = {index: [] for index in remaining}
-    for raw_first, raw_second in np.asarray(mesh.face_adjacency, dtype=np.int64):
-        first, second = int(raw_first), int(raw_second)
-        if first in remaining and second in remaining:
-            adjacency[first].append(second)
-            adjacency[second].append(first)
+    for first, second in _adjacency_rows_within(mesh, remaining).tolist():
+        adjacency[first].append(second)
+        adjacency[second].append(first)
     charts: list[np.ndarray] = []
     while remaining:
         seed = next(iter(remaining))
@@ -2853,11 +2906,9 @@ def _extract_local_analytic_regions(
     if len(remaining) < 20:
         return [], [np.asarray(sorted(remaining), dtype=np.int64)]
     neighbors: dict[int, list[int]] = {index: [] for index in remaining}
-    for raw_first, raw_second in np.asarray(mesh.face_adjacency, dtype=np.int64):
-        first, second = int(raw_first), int(raw_second)
-        if first in remaining and second in remaining:
-            neighbors[first].append(second)
-            neighbors[second].append(first)
+    for first, second in _adjacency_rows_within(mesh, remaining).tolist():
+        neighbors[first].append(second)
+        neighbors[second].append(first)
     detected: list[tuple[_AnalyticFit, np.ndarray]] = []
     # Very large filleted parts can contain many distinct cylinders in one
     # tangent chain. On smaller mixed/freeform models, a deep peel starts
@@ -3224,11 +3275,9 @@ def _extract_local_torus_regions(
     if len(remaining) < 40:
         return [], [np.asarray(sorted(remaining), dtype=np.int64)]
     neighbors: dict[int, list[int]] = {index: [] for index in remaining}
-    for raw_first, raw_second in np.asarray(mesh.face_adjacency, dtype=np.int64):
-        first, second = int(raw_first), int(raw_second)
-        if first in remaining and second in remaining:
-            neighbors[first].append(second)
-            neighbors[second].append(first)
+    for first, second in _adjacency_rows_within(mesh, remaining).tolist():
+        neighbors[first].append(second)
+        neighbors[second].append(first)
     detected: list[tuple[_AnalyticFit, np.ndarray]] = []
     # Use the extended peel only for dense models where many true fillets can
     # share one connected region; retain the conservative cap for smaller
@@ -3426,12 +3475,14 @@ def _merge_adjacent_torus_patches(
         owner = np.full(len(mesh.faces), -1, dtype=np.int32)
         for index, patch in enumerate(working):
             owner[patch.face_indices] = index
-        adjacent_pairs: set[tuple[int, int]] = set()
-        for raw_first, raw_second in np.asarray(mesh.face_adjacency, dtype=np.int64):
-            first_owner = int(owner[int(raw_first)])
-            second_owner = int(owner[int(raw_second)])
-            if first_owner >= 0 and second_owner >= 0 and first_owner != second_owner:
-                adjacent_pairs.add(tuple(sorted((first_owner, second_owner))))
+        rows = np.asarray(mesh.face_adjacency, dtype=np.int64).reshape((-1, 2))
+        first_owners, second_owners = owner[rows[:, 0]], owner[rows[:, 1]]
+        touching = (first_owners >= 0) & (second_owners >= 0) & (first_owners != second_owners)
+        adjacent_pairs: set[tuple[int, int]] = set(zip(
+            np.minimum(first_owners, second_owners)[touching].tolist(),
+            np.maximum(first_owners, second_owners)[touching].tolist(),
+            strict=True,
+        ))
         merged = False
         for first_index, second_index in sorted(adjacent_pairs):
             first = working[first_index]
@@ -5067,34 +5118,42 @@ def _build_adjacency(
         for patch_id, loops in patch_loops.items()
         if loops
     }
+    # Bounding boxes of every patch that has loops, in patch order, so each
+    # patch tests all later ones at once with the same comparison as before.
+    bounded = [
+        (index, patch) for index, patch in enumerate(patches)
+        if patch_loops.get(patch.patch_id) and patch.patch_id in patch_bounds
+    ]
+    bounded_order = np.asarray([index for index, _ in bounded], dtype=np.int64)
+    lows = np.asarray(
+        [patch_bounds[patch.patch_id][0] for _, patch in bounded], dtype=float,
+    ).reshape((-1, 3))
+    highs = np.asarray(
+        [patch_bounds[patch.patch_id][1] for _, patch in bounded], dtype=float,
+    ).reshape((-1, 3))
     for first_index, first in enumerate(patches):
         first_bounds = patch_bounds.get(first.patch_id)
         if first_bounds is None:
             continue
-        for second in patches[first_index + 1 :]:
+        later = np.flatnonzero(bounded_order > first_index)
+        apart = np.any(first_bounds[1] + tolerance * 1.5 < lows[later], axis=1) | np.any(
+            highs[later] + tolerance * 1.5 < first_bounds[0], axis=1
+        )
+        for position in later[~apart]:
+            second = bounded[int(position)][1]
             geometric: list[np.ndarray] = []
-            second_loops = patch_loops.get(second.patch_id, [])
-            if not second_loops:
-                continue
+            second_loops = patch_loops[second.patch_id]
             pair = tuple(sorted((first.patch_id, second.patch_id)))
             # A shared triangle-edge chain is exact topology. Proximity-based
             # matching exists for independently tessellated, nonconformal
             # seams and must not replace an already known watertight chain.
             if pair in curves_by_pair:
                 continue
-            second_bounds = patch_bounds[second.patch_id]
-            if np.any(first_bounds[1] + tolerance * 1.5 < second_bounds[0]) or np.any(
-                second_bounds[1] + tolerance * 1.5 < first_bounds[0]
-            ):
-                continue
             for loop in patch_loops[first.patch_id]:
-                distances = np.full(len(loop), math.inf, dtype=float)
+                near = np.zeros(len(loop), dtype=bool)
                 for other in second_loops:
-                    distances = np.minimum(
-                        distances,
-                        _point_to_polyline_distances(loop, other),
-                    )
-                for run in _cyclic_true_runs(distances <= tolerance * 1.5):
+                    near |= _points_near_polyline(loop, other, tolerance * 1.5)
+                for run in _cyclic_true_runs(near):
                     if len(run) >= 2:
                         geometric.append(loop[run])
             if not geometric:
