@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Filleted and chamfered parts now convert to exact CAD surfaces much more
+  often. See [fillet-conversion-quality](docs/fillet-conversion-quality-2026-11-29.md).
+  - Blend networks (edge fillets meeting corner spheres, chamfer bands of cones
+    and flat strips) that used to survive as one freeform region are peeled
+    into cylinders, cones, spheres and tori. The peel is adopted only when
+    primitives and exactly planar leftovers cover at least 95% of the region,
+    and a cheap probe skips it on genuine freeform surfaces.
+  - Tangent sphere/cylinder junctions get their exact shared circle as the
+    trim and exact corner vertices, and triangles misowned across the junction
+    move to the right surface. Rounded boxes no longer produce B-spline trims
+    with millimetre tolerances or unmeshable corner faces.
+  - Flat walls misfitted as huge-radius cylinders become planes, and a chamfer
+    cone split between a locally fitting cylinder and cone pieces is merged
+    back into one cone.
+
 - Made very large and dense inputs finish in minutes instead of running into
   the one-hour analytic deadline. See
   [dense-model-performance](docs/dense-model-performance-2026-11-29.md).
