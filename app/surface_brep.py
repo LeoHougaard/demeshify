@@ -43,7 +43,8 @@ from OCP.Geom import (
     Geom_SurfaceOfRevolution,
     Geom_ToroidalSurface,
 )
-from OCP.GeomAbs import GeomAbs_C0, GeomAbs_C2
+from OCP.GeomAbs import GeomAbs_BezierCurve, GeomAbs_BSplineCurve, GeomAbs_C0, GeomAbs_C2
+from OCP.GeomAdaptor import GeomAdaptor_Curve
 from OCP.GeomAPI import (
     GeomAPI_Interpolate,
     GeomAPI_IntSS,
@@ -267,6 +268,27 @@ def _surface_model(patch: SurfacePatch, mesh: object) -> _SurfaceModel | None:
     return None
 
 
+
+# Intersections of fitted freeform-like supports (for example two tori fitted to
+# an organic surface) can come back as B-splines with tens of thousands of
+# poles. Projecting onto them is quadratic in OCCT and took hours; no usable
+# trim between two analytic supports is that complex, so other trim
+# strategies are used instead.
+_MAXIMUM_INTERSECTION_POLES = 10_000
+
+
+def _usable_intersection_curve(curve: object) -> bool:
+    try:
+        adaptor = GeomAdaptor_Curve(curve)
+        if adaptor.GetType() == GeomAbs_BSplineCurve:
+            return adaptor.NbPoles() <= _MAXIMUM_INTERSECTION_POLES
+        if adaptor.GetType() == GeomAbs_BezierCurve:
+            return adaptor.NbPoles() <= _MAXIMUM_INTERSECTION_POLES
+    except Exception:
+        return False
+    return True
+
+
 def _project_parameters(points: np.ndarray, curve: object) -> tuple[float, np.ndarray]:
     parameters: list[float] = []
     distances: list[float] = []
@@ -449,6 +471,8 @@ def _intersection_edge(
     best: tuple[float, object, np.ndarray] | None = None
     for index in range(1, intersection.NbLines() + 1):
         curve = intersection.Line(index)
+        if not _usable_intersection_curve(curve):
+            continue
         error, parameters = _project_parameters(points, curve)
         if len(parameters) == 0:
             continue
@@ -568,6 +592,8 @@ def _wrapped_intersection_trim_chain(
     best: tuple[float, object, np.ndarray] | None = None
     for index in range(1, intersection.NbLines() + 1):
         curve = intersection.Line(index)
+        if not _usable_intersection_curve(curve):
+            continue
         error, parameters = _project_parameters(points, curve)
         if len(parameters) == 0 or not math.isfinite(error):
             continue
