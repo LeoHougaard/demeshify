@@ -51,7 +51,7 @@ def test_small_inputs_never_receive_a_facet_budget(tmp_path, monkeypatch):
     monkeypatch.setattr(surface_reconstruction, "recover_prismatic_solid", lambda *_: None)
     report = surface_reconstruction._reconstruct_surfaces_direct("small", path, path.name)
     assert report.status == "complete"
-    assert budgets and all(budget is None for budget in budgets)
+    assert budgets and all(budget is None for budget in budgets)  # keyword omitted
 
 
 def _dense_box(tmp_path):
@@ -66,7 +66,7 @@ def _dense_box(tmp_path):
 def test_dense_model_uses_a_verified_working_mesh(tmp_path, monkeypatch):
     path, triangles = _dense_box(tmp_path)
     monkeypatch.setattr(surface_reconstruction, "FACET_BUDGET", 1_000)
-    monkeypatch.setattr(surface_reconstruction, "WORKING_MESH_TRIANGLES", (500,))
+    monkeypatch.setattr(surface_reconstruction, "WORKING_MESH_TRIANGLES", (1_500,))
     monkeypatch.setattr(surface_reconstruction, "recover_prismatic_solid", lambda *_: None)
     original = surface_reconstruction.build_surface_brep
 
@@ -101,7 +101,7 @@ def test_dense_model_uses_a_verified_working_mesh(tmp_path, monkeypatch):
 def test_working_mesh_that_fails_full_verification_is_discarded(tmp_path, monkeypatch):
     path, triangles = _dense_box(tmp_path)
     monkeypatch.setattr(surface_reconstruction, "FACET_BUDGET", 1_000)
-    monkeypatch.setattr(surface_reconstruction, "WORKING_MESH_TRIANGLES", (500,))
+    monkeypatch.setattr(surface_reconstruction, "WORKING_MESH_TRIANGLES", (1_500,))
     monkeypatch.setattr(surface_reconstruction, "recover_prismatic_solid", lambda *_: None)
     original = surface_reconstruction.build_surface_brep
 

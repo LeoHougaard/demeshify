@@ -360,6 +360,23 @@ def _edge_chains(edges: np.ndarray) -> list[np.ndarray]:
 
 
 
+
+class DenseFacetingAbort(RuntimeError):
+    """The full-resolution B-rep would need more per-triangle facets than allowed."""
+
+
+# Recognition this fragmented cannot be trimmed and sewn into a fitted solid:
+# more surfaces than this, averaging fewer triangles than this each.
+FRAGMENTED_SURFACE_COUNT = 2_000
+FRAGMENTED_TRIANGLES_PER_SURFACE = 30
+
+
+def _is_fragmented(triangle_count: int, surface_count: int) -> bool:
+    return bool(
+        surface_count > FRAGMENTED_SURFACE_COUNT
+        and triangle_count < surface_count * FRAGMENTED_TRIANGLES_PER_SURFACE
+    )
+
 def _adjacency_rows_within(mesh: object, faces: set[int]) -> np.ndarray:
     """Face-adjacency rows whose two faces both lie in ``faces``, in mesh order.
 
@@ -5191,8 +5208,14 @@ def detect_surface_graph(
     normal_tolerance_degrees: float = 5.0,
     smooth_angle_degrees: float = 30.0,
     minimum_area_ratio: float = 0.0002,
+    abort_fragmented: bool = False,
 ) -> SurfaceGraph:
     """Recognize elementary analytic surfaces and retain all residual patches.
+
+    With ``abort_fragmented``, raise ``DenseFacetingAbort`` as soon as plane
+    detection or the smooth-component split shows fragmented recognition (see
+    ``_is_fragmented``); each later stage only adds surfaces. Completed
+    results are unaffected.
 
     Surface equations are solved against unique mesh nodes. Triangle topology is
     used only to establish connected neighborhoods and estimate orientation; a
@@ -5265,6 +5288,11 @@ def detect_surface_graph(
             coplanar_components, planar_patches = strict_components, strict_planes
         else:
             coplanar_components, planar_patches = local_components, local_planes
+    if abort_fragmented and _is_fragmented(len(mesh.faces), len(planar_patches)):
+        raise DenseFacetingAbort(
+            f"plane detection split the model into {len(planar_patches):,} surfaces of "
+            f"{len(mesh.faces) / len(planar_patches):.1f} triangles on average"
+        )
     face_patch_ids = np.full(len(mesh.faces), "", dtype=object)
     for patch in planar_patches:
         face_patch_ids[patch.face_indices] = patch.patch_id
@@ -5280,6 +5308,14 @@ def detect_surface_graph(
         for face_indices in all_components
         if np.any(available[face_indices])
     ]
+    if abort_fragmented and _is_fragmented(
+        int(np.count_nonzero(available)), len(components) + len(planar_patches),
+    ):
+        # Each smooth component becomes at least one fitted surface.
+        raise DenseFacetingAbort(
+            f"recognition split the model into at least {len(components) + len(planar_patches):,} "
+            "surfaces of a few triangles each"
+        )
     recognized: dict[
         str,
         list[CylindricalPatch | ConicalPatch | SphericalPatch | ToroidalPatch],

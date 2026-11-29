@@ -19,6 +19,7 @@ import trimesh
 
 from .jobs import CONVERSION_TIMEOUT_SECONDS
 from .mesh import MeshData, load_mesh, mesh_warnings
+from .mesh_simplify import cluster_simplify
 from .prismatic_recovery import recover_prismatic_solid
 from .schemas import ReconstructionReport, SurfaceBRepReport
 from .scoring import _local_samples, _point_mesh_distances, score_exported_shape
@@ -116,24 +117,27 @@ def _reconstruct_on_working_mesh(
     for target in WORKING_MESH_TRIANGLES:
         if target > len(data.mesh.faces) // 2:
             break
-        report = _reconstruct_on_working_mesh_once(
-            run_id, stl_path, original_name, data, update, started, target,
-        )
-        if report is not None:
-            return report
+        for method in ("clustered", "decimated"):
+            update(f"working_mesh_start triangles={len(data.mesh.faces)} "
+                   f"target={target} method={method}")
+            working_mesh = _working_mesh(data, target, method)
+            if working_mesh is None:
+                update("working_mesh_rejected reason=topology")
+                continue
+            report = _reconstruct_on_working_mesh_once(
+                run_id, stl_path, original_name, data, update, started, working_mesh,
+            )
+            if report is not None:
+                return report
     return None
 
 
-def _reconstruct_on_working_mesh_once(
-    run_id: str,
-    stl_path: Path,
-    original_name: str,
-    data: MeshData,
-    update: Callable[[str], None],
-    started: float,
-    target: int,
-) -> ReconstructionReport | None:
-    update(f"working_mesh_start triangles={len(data.mesh.faces)} target={target}")
+def _working_mesh(data: MeshData, target: int, method: str) -> trimesh.Trimesh | None:
+    """A watertight simplification with the input's bodies and volume, or None."""
+
+    if method == "clustered":
+        # Keeps planar faces flat and sharp edges sharp, which recognition needs.
+        return cluster_simplify(data.mesh, target)
     try:
         vertices, faces, _, _ = pcu.decimate_triangle_mesh(
             np.asarray(data.mesh.vertices, dtype=np.float64),
@@ -150,8 +154,19 @@ def _reconstruct_on_working_mesh_once(
         or working_mesh.body_count != data.report.body_count
         or abs(abs(float(working_mesh.volume)) - source_volume) > source_volume * 0.02
     ):
-        update("working_mesh_rejected reason=topology")
         return None
+    return working_mesh
+
+
+def _reconstruct_on_working_mesh_once(
+    run_id: str,
+    stl_path: Path,
+    original_name: str,
+    data: MeshData,
+    update: Callable[[str], None],
+    started: float,
+    working_mesh: trimesh.Trimesh,
+) -> ReconstructionReport | None:
     threshold = _acceptance_threshold(data.diagonal)
     directory = stl_path.parent
     with tempfile.TemporaryDirectory(dir=directory, prefix="working-mesh-") as temporary:
@@ -283,8 +298,13 @@ def _reconstruct_surfaces_direct(
             FACET_BUDGET
             if not browser_recovery and len(data.mesh.faces) > FACET_BUDGET else None
         )
+        if working_mesh_attempt:
+            # Any retained facet makes a proposal unacceptable; stop at the first.
+            budget = 0
         try:
-            result = build_surface_brep(data, update, facet_budget=budget)
+            # Small inputs call the builder exactly as before.
+            options = {"facet_budget": budget} if budget is not None else {}
+            result = build_surface_brep(data, update, **options)
         except DenseFacetingAbort as exc:
             update(f"surface_dense_faceting_stopped {exc}")
             if working_mesh_attempt:

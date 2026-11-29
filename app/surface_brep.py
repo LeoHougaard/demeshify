@@ -107,8 +107,11 @@ from .scoring import _local_samples, _point_mesh_distances, _step_mesh
 from .step import load_step_shape, offer_inspected_step, unowned_geometry_counts
 from .step_preview import DegeneratePreviewTriangle, export_stl_preview
 from .surface_graph import (
+    FRAGMENTED_SURFACE_COUNT,
+    FRAGMENTED_TRIANGLES_PER_SURFACE,
     ConicalPatch,
     CylindricalPatch,
+    DenseFacetingAbort,
     FreeformPatch,
     LinearExtrusionPatch,
     PlanarPatch,
@@ -158,10 +161,6 @@ class _CanonicalVertex:
     point: np.ndarray
     vertex: TopoDS_Vertex
     tolerance: float
-
-
-class DenseFacetingAbort(RuntimeError):
-    """The full-resolution B-rep would need more per-triangle facets than allowed."""
 
 
 @dataclass(slots=True)
@@ -5027,7 +5026,22 @@ def _build_surface_brep_single(
     trimming_tolerance_scale: float = 1.0,
     facet_budget: int | None = None,
 ) -> SurfaceBRepResult:
-    graph = detect_surface_graph(data)
+    graph = (
+        detect_surface_graph(data, abort_fragmented=True)
+        if facet_budget is not None else detect_surface_graph(data)
+    )
+    if (
+        facet_budget is not None
+        and len(graph.patches) > FRAGMENTED_SURFACE_COUNT
+        and len(data.mesh.faces) < len(graph.patches) * FRAGMENTED_TRIANGLES_PER_SURFACE
+    ):
+        # Noise or sampling defeated recognition: thousands of surfaces of a
+        # few triangles each cannot be trimmed and sewn into a fitted solid,
+        # and trimming their adjacency alone takes far beyond the deadline.
+        raise DenseFacetingAbort(
+            f"recognition split the model into {len(graph.patches):,} surfaces of "
+            f"{len(data.mesh.faces) / len(graph.patches):.1f} triangles on average"
+        )
     if progress_callback is not None:
         progress_callback(
             f"surface_detection_done surfaces={len(graph.patches)} "
