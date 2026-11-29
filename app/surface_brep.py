@@ -5872,7 +5872,7 @@ def export_surface_brep(
             raise ValueError("Could not write reconstructed STL preview")
     if inspected:
         # Verification reads this STEP next; skip parsing the same bytes again.
-        offer_inspected_step(step_path, roundtrip)
+        offer_inspected_step(step_path, roundtrip, valid=True)
     (directory / "surface_graph.json").write_text(
         json.dumps(
             surface_graph_json(
