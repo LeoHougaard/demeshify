@@ -83,6 +83,23 @@ def test_build_surface_brep_preserves_elementary_surface_types(
     assert not result.warnings
 
 
+def test_cone_with_interrupting_bores_retains_the_scalloped_rim(tmp_path):
+    stock = cq.Solid.makeCone(4, 2, 2)
+    for offset in (-2.25, 2.25):
+        stock = stock.cut(cq.Solid.makeCylinder(1, 4, (offset, 0, -1)))
+    source = stock.rotate((0, 0, 0), (1, 2, 0), 47)
+    path = tmp_path / "scalloped-rim.stl"
+    source.exportStl(str(path), tolerance=0.003, angularTolerance=0.07, relative=False)
+    result = build_surface_brep(load_mesh(path, path.name))
+
+    assert result.closed and result.valid and result.solid_count == 1
+    assert result.point_fitted_face_count == result.faceted_face_count == 0
+    assert sorted(f.geomType() for f in result.shape.Faces()) == [
+        "CONE", "CYLINDER", "CYLINDER", "PLANE", "PLANE",
+    ]
+    assert result.shape.Volume() == pytest.approx(source.Volume(), rel=0.001)
+
+
 @pytest.mark.parametrize("cut_height", [-7, 7])
 def test_spherical_cap_retains_curved_surface_across_rotated_pole(tmp_path, cut_height):
     sphere = cq.Workplane("XY").sphere(10)
@@ -98,6 +115,44 @@ def test_spherical_cap_retains_curved_surface_across_rotated_pole(tmp_path, cut_
     assert result.faceted_face_count == 0
     assert {face.geomType() for face in result.shape.Faces()} == {"PLANE", "SPHERE"}
     assert abs(result.shape.Volume() / source.Volume() - 1) < 0.001
+
+
+def test_clipped_cone_sews_to_its_caps_with_shared_circular_arcs(tmp_path) -> None:
+    source = cq.Solid.makeCone(2, 4, 5, angleDegrees=100)
+    path = tmp_path / "sector.stl"
+    source.exportStl(str(path), tolerance=0.005, angularTolerance=0.1, relative=False)
+    result = build_surface_brep(load_mesh(path, path.name))
+    export_surface_brep(result, tmp_path)
+
+    shape = cq.importers.importStep(str(tmp_path / "reconstruction.step")).val()
+    assert shape.isValid() and len(shape.Solids()) == 1
+    cone, = [face for face in shape.Faces() if face.geomType() == "CONE"]
+    assert sorted(edge.geomType() for edge in cone.Edges()) == [
+        "CIRCLE", "CIRCLE", "LINE", "LINE",
+    ]
+    assert shape.Volume() == pytest.approx(source.Volume(), rel=1e-4)
+
+
+@pytest.mark.parametrize(("curve_length", "usable"), [(1.0, True), (1e8, False)])
+def test_intersection_parameters_resolve_the_physical_trim(monkeypatch, curve_length, usable):
+    from OCP.Geom import Geom_BezierCurve
+    from OCP.gp import gp_Pnt
+    from OCP.TColgp import TColgp_Array1OfPnt
+
+    # Both curves contain the same half-millimetre edge. Their [0, 1]
+    # parameter domains assign very different physical lengths to OCCT noise.
+    poles = TColgp_Array1OfPnt(1, 2)
+    poles.SetValue(1, gp_Pnt(0, 0, 0))
+    poles.SetValue(2, gp_Pnt(curve_length, 0, 0))
+    curve = Geom_BezierCurve(poles)
+    intersection = SimpleNamespace(IsDone=lambda: True, NbLines=lambda: 1, Line=lambda _: curve)
+    monkeypatch.setattr(surface_brep, "GeomAPI_IntSS", lambda *_: intersection)
+    model = SimpleNamespace(surface=None)
+    nodes = np.array([[0.25, 0, 0], [0.5, 0, 0], [0.75, 0, 0]])
+
+    edge = surface_brep._intersection_edge(model, model, nodes, 0.001)
+
+    assert (edge is not None) == usable
 
 
 def test_intersected_fillets_create_ten_analytic_trimmed_faces() -> None:
@@ -939,3 +994,23 @@ def test_invalid_worker_solid_preserves_diagnostic_then_uses_faceted_carrier(
     roundtrip = cq.importers.importStep(str(tmp_path / "reconstruction.step")).val()
     assert roundtrip.isValid()
     assert len(roundtrip.Solids()) == 1
+
+
+def test_unverified_blend_candidate_leaves_standard_reconstruction_available(tmp_path, monkeypatch):
+    path = tmp_path / "input.stl"
+    mesh = trimesh.creation.box(extents=(7, 5, 3))
+    mesh.export(path)
+    ordinary = build_surface_brep(load_mesh(path, path.name))
+    undersized = replace(ordinary, shape=ordinary.shape.scale(0.5))
+    monkeypatch.setattr(surface_reconstruction, "recover_prismatic_solid", lambda *_: None)
+    monkeypatch.setattr(surface_reconstruction, "build_spherical_blend_brep", lambda _: undersized)
+    stages = []
+
+    report = reconstruct_surfaces(
+        "blend", path, path.name, progress_callback=stages.append, isolate=False
+    )
+
+    assert "surface_spherical_blend_verification_start" in stages
+    assert report.status == "complete"
+    reopened = cq.importers.importStep(str(tmp_path / "reconstruction.step")).val()
+    assert reopened.Volume() == pytest.approx(mesh.volume)

@@ -19,8 +19,10 @@ from .schemas import ReconstructionReport, SurfaceBRepReport
 from .scoring import _local_samples, _point_mesh_distances, score_exported_shape
 from .storage import atomic_write_text
 from .surface_brep import (
+    build_bore_topology_brep,
     build_faceted_brep,
     build_planar_topology_brep,
+    build_spherical_blend_brep,
     build_surface_brep,
     export_surface_brep,
 )
@@ -78,6 +80,8 @@ def _reconstruct_surfaces_direct(
     original_name: str,
     input_units: str = "mm",
     progress_callback: Callable[[str], None] | None = None,
+    *,
+    browser_recovery: bool = False,
 ) -> ReconstructionReport:
     """Recover, trim, sew, and verify a surface-based OpenCascade solid."""
 
@@ -100,23 +104,67 @@ def _reconstruct_surfaces_direct(
         update("surface_reconstruction_complete preview=reconstruction.stl")
         return recovered
     update("surface_detection_start")
-    result = build_surface_brep(data, update)
     threshold = _acceptance_threshold(data.diagonal)
-    # Preserve the fitted artifact even when it misses a downstream topology
-    # or geometry gate. Replacing it in-place with the source triangle carrier
-    # hid the actual reconstruction failure and made a faceted model appear to
-    # be a successful analytic result. Process-level crash/timeout recovery is
-    # still isolated below, but it is explicitly reported as best effort.
-    update("surface_export_start")
-    export_surface_brep(
-        result,
-        stl_path.parent,
-        data.source_path,
-        source_unit_scale=data.report.unit_scale,
-    )
-    update("surface_verification_start preview=reconstruction.stl")
-    score = score_exported_shape(data, stl_path.parent, require_solid=False)
-    passed = _passes_surface_gate(result, score, threshold)
+    def verify_alternative(candidate, prefix):
+        with tempfile.TemporaryDirectory(dir=stl_path.parent, prefix=prefix) as temporary:
+            working = Path(temporary)
+            export_surface_brep(
+                candidate, working, data.source_path, source_unit_scale=data.report.unit_scale,
+            )
+            grade = score_exported_shape(data, working, require_solid=True)
+            if not _passes_surface_gate(candidate, grade, threshold):
+                return None
+            for name in ("reconstruction.step", "reconstruction.stl", "surface_graph.json"):
+                shutil.copy2(working / name, stl_path.parent / name)
+            return grade
+
+    result = score = None
+    try:
+        candidate = build_spherical_blend_brep(data)
+        if candidate is not None:
+            update("surface_spherical_blend_verification_start")
+            score = verify_alternative(candidate, "blend-")
+            if score is not None:
+                result = candidate
+    except Exception:
+        # A failed alternate construction leaves the ordinary fitter available.
+        pass
+    if result is None:
+        result = build_surface_brep(data, update)
+        if not result.closed and result.graph.cylindrical_patches and result.graph.conical_patches:
+            try:
+                from .creased_solid import recover_creased_solid
+
+                candidate = recover_creased_solid(data, result.graph)
+                if candidate is not None:
+                    score = verify_alternative(candidate, "partition-")
+                    if score is not None:
+                        result = candidate
+                        update("surface_partition_verified")
+            except Exception:
+                pass
+        # Retain a supported bore on a closed carrier before scoring open diagnostics.
+        if not result.closed and result.graph.freeform_patches and result.graph.cylindrical_patches:
+            try:
+                hybrid = build_bore_topology_brep(data, result.graph)
+            except Exception:
+                hybrid = None
+            if hybrid is not None:
+                result = hybrid
+                update("surface_bore_topology_recovered")
+        if score is None:
+            update("surface_export_start")
+            export_surface_brep(
+                result, stl_path.parent, data.source_path, source_unit_scale=data.report.unit_scale,
+            )
+            diagnostic_only = (
+                browser_recovery and data.report.watertight and not result.closed
+                and bool(result.graph.freeform_patches)
+            )
+            if not diagnostic_only:
+                update("surface_verification_start preview=reconstruction.stl")
+                score = score_exported_shape(data, stl_path.parent, require_solid=False)
+    passed = score is not None and _passes_surface_gate(result, score, threshold)
 
     if (
         not passed and data.report.watertight and data.report.body_count == 1
@@ -144,40 +192,53 @@ def _reconstruct_surfaces_direct(
             except Exception:
                 pass
 
-    if not passed and time.perf_counter() - started < 60:
-        # Independent fitted boundaries can lose the topology of a thin planar
-        # profile. Merge coplanar source faces instead, and adopt that candidate
-        # only after the same delivered-STEP checks used for every other model.
+    if not passed and not result.graph.freeform_patches:
+        # Give the ordinary fine trimming retry first chance on analytic
+        # models. Verify any source-topology repair on its own before adoption.
         with tempfile.TemporaryDirectory(
-            dir=stl_path.parent, prefix="planar-topology-",
+            dir=stl_path.parent, prefix="source-topology-",
         ) as temporary:
             working = Path(temporary)
             try:
-                planar = build_planar_topology_brep(data, result.graph)
-                if planar is not None:
-                    update("surface_planar_topology_verification_start")
+                repair = None
+                if time.perf_counter() - started < 60:
+                    repair = build_planar_topology_brep(data, result.graph)
+                if repair is None and not result.closed:
+                    repair = build_bore_topology_brep(data, result.graph)
+                if repair is not None:
+                    update("surface_bore_topology_verification_start" if repair.faceted_fallback
+                           else "surface_planar_topology_verification_start")
                     export_surface_brep(
-                        planar, working, data.source_path,
+                        repair, working, data.source_path,
                         source_unit_scale=data.report.unit_scale,
                     )
-                    planar_score = score_exported_shape(data, working, require_solid=False)
-                    if _passes_surface_gate(planar, planar_score, threshold):
+                    repair_score = score_exported_shape(data, working, require_solid=False)
+                    if (repair.valid and repair.closed and repair.free_edge_count == 0
+                            and passes_geometry_gate(repair_score, threshold)):
                         for name in (
                             "reconstruction.step", "reconstruction.stl", "surface_graph.json",
                         ):
                             shutil.copy2(working / name, stl_path.parent / name)
-                        result, score, passed = planar, planar_score, True
+                        result, score = repair, repair_score
+                        passed = _passes_surface_gate(result, score, threshold)
             except Exception:
                 pass
 
     warnings = [*mesh_warnings(data), *result.warnings]
-    warnings.extend(verification_warnings(score, threshold))
+    if score is not None:
+        warnings.extend(verification_warnings(score, threshold))
     if result.point_fitted_face_count:
         warnings.append(
             f"{result.point_fitted_face_count} residual regions were represented "
             "by B-spline surfaces fitted to STL boundary and interior nodes."
         )
-    if not passed:
+    geometry_verified = (
+        score is not None and result.valid and result.closed and result.free_edge_count == 0
+        and passes_geometry_gate(score, threshold)
+    )
+    if score is None:
+        warnings.append("Open fitted STEP retained for diagnosis. Distance scoring was skipped.")
+    elif not passed and not geometry_verified:
         message = (
             "Surface recognition produced a valid fitted B-rep face set, but the "
             "joining experiment is not yet watertight. Closure is not used as a "
@@ -204,6 +265,7 @@ def _reconstruct_surfaces_direct(
         faceted_patch_count=result.faceted_patch_count,
         faceted_face_count=result.faceted_face_count,
         source_mesh_fallback=result.source_mesh_fallback,
+        fallback_geometry_verified=result.faceted_fallback and geometry_verified,
     )
     report = ReconstructionReport(
         id=run_id,

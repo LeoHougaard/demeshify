@@ -14,12 +14,13 @@ from OCP.BRepTools import BRepTools_WireExplorer
 from OCP.GeomAbs import GeomAbs_Line, GeomAbs_Plane
 from OCP.TopAbs import TopAbs_FACE, TopAbs_REVERSED, TopAbs_WIRE
 from OCP.TopExp import TopExp_Explorer
+from OCP.TopLoc import TopLoc_Location
 from OCP.TopoDS import TopoDS
 
 from .cad import export_plan
 from .mesh import MeshData, surface_samples
 from .schemas import ReconstructionPlan, ScoreReport
-from .step import load_step_shape, unowned_geometry_counts
+from .step import load_step_shape, triangulation_arrays, unowned_geometry_counts
 
 
 @dataclass(slots=True)
@@ -85,12 +86,28 @@ def _step_mesh(shape: cq.Shape, tolerance: float) -> trimesh.Trimesh:
     mesher = BRepMesh_IncrementalMesh(shape.wrapped, tolerance, False, 0.04, False)
     if not mesher.IsDone():
         raise ValueError("The exported STEP could not be tessellated for verification")
-    vertices, triangles = shape.tessellate(tolerance, angularTolerance=0.04)
-    if not vertices or not triangles:
+    # Preserve CadQuery's mesh readiness check before reading native arrays.
+    # Some curved trims are remeshed here even after absolute meshing.
+    shape.mesh(tolerance, angularTolerance=0.04)
+    point_blocks, face_blocks = [], []
+    offset = 0
+    for face in shape.Faces():
+        location = TopLoc_Location()
+        poly = BRep_Tool.Triangulation_s(face.wrapped, location)
+        if poly is None:
+            continue
+        points, indices = triangulation_arrays(poly, location)
+        indices += offset
+        if face.wrapped.Orientation() == TopAbs_REVERSED:
+            indices = indices[:, (0, 2, 1)]
+        point_blocks.append(points)
+        face_blocks.append(indices)
+        offset += len(points)
+    if not offset or not any(len(block) for block in face_blocks):
         raise ValueError("The exported STEP produced no verification triangles")
     return trimesh.Trimesh(
-        vertices=np.asarray([vertex.toTuple() for vertex in vertices], dtype=np.float64),
-        faces=np.asarray(triangles, dtype=np.int64),
+        vertices=np.concatenate(point_blocks),
+        faces=np.concatenate(face_blocks),
         process=True,
     )
 
@@ -114,10 +131,18 @@ def _spatial_samples(points: np.ndarray, maximum: int) -> np.ndarray:
     span[span == 0] = 1
     budget = maximum - len(extrema)
 
+    point_indices = np.arange(len(points))
+    normalized = np.ascontiguousarray(((ordered - origin) / span).T)
+
     def cell_starts(resolution: int) -> np.ndarray:
-        cells = ((ordered - origin) / span * resolution).astype(np.int64)
-        cells = np.minimum(cells, resolution - 1)
-        keys = (cells[:, 0] * resolution + cells[:, 1]) * resolution + cells[:, 2]
+        cells = (normalized * resolution).astype(np.int64)
+        np.minimum(cells, resolution - 1, out=cells)
+        keys = (cells[0] * resolution + cells[1]) * resolution + cells[2]
+        # For compact grids reduce directly to the first ordered point per cell.
+        if resolution ** 3 <= len(points) * 2:
+            first = np.full(resolution ** 3, len(points), dtype=np.intp)
+            np.minimum.at(first, keys, point_indices)
+            return first[first < len(points)]
         return np.unique(keys, return_index=True)[1]
 
     # Use the finest grid that fits the budget. On surfaces this adapts to their
@@ -215,15 +240,21 @@ def score_exported_shape(
 
     step_shape = load_step_shape(directory / "reconstruction.step")
     solids = step_shape.Solids()
-    unowned = unowned_geometry_counts(step_shape)
-    valid_brep = bool(step_shape.isValid() and step_shape.Faces())
-    valid_solid = bool(
-        valid_brep
-        and solids
-        and all(solid.isValid() for solid in solids)
-        and sum(len(solid.Faces()) for solid in solids) == len(step_shape.Faces())
-        and not unowned
-    )
+    face_count = len(step_shape.Faces()) if step_shape.isValid() else 0
+    valid_brep = bool(face_count)
+    if len(solids) == 1 and step_shape.wrapped.IsEqual(solids[0].wrapped):
+        # The validated root owns every subshape, including any cavity shells.
+        unowned = {}
+        valid_solid = valid_brep
+    else:
+        unowned = unowned_geometry_counts(step_shape)
+        valid_solid = bool(
+            valid_brep
+            and solids
+            and all(solid.isValid() for solid in solids)
+            and sum(len(solid.Faces()) for solid in solids) == face_count
+            and not unowned
+        )
     tessellation = max(min(data.diagonal * 0.00005, 0.01), 1e-7)
     candidate_mesh = (
         _step_mesh(step_shape, tessellation)
@@ -258,23 +289,20 @@ def score_exported_shape(
             float(np.max(target_distances[len(target_points):])),
             float(np.max(candidate_distances[len(candidate_points):])),
         )
-    candidate_is_watertight = bool(candidate_mesh.is_watertight)
+    # Strict scores use the validated STEP solid's volume. Preview-only scores
+    # need the tessellation's watertightness before using its mesh volume.
     volume_comparable = bool(
         data.mesh.is_watertight
-        and (valid_solid if verify_step_geometry else candidate_is_watertight)
+        and (valid_solid if verify_step_geometry else candidate_mesh.is_watertight)
     )
-    target_volume = abs(float(data.mesh.volume)) if volume_comparable else None
-    candidate_solid_volume = (
-        sum(abs(float(solid.Volume())) for solid in solids)
-        if verify_step_geometry and valid_solid
-        else abs(float(candidate_mesh.volume)) if candidate_is_watertight else None
-    )
-    candidate_volume = candidate_solid_volume if volume_comparable else None
-    volume_error = (
-        abs(candidate_volume - target_volume) / max(target_volume, 1e-9) * 100
-        if target_volume is not None and candidate_volume is not None
-        else 0.0
-    )
+    volume_error = 0.0
+    if volume_comparable:
+        target_volume = abs(float(data.mesh.volume))
+        candidate_volume = (
+            sum(abs(float(solid.Volume())) for solid in solids)
+            if verify_step_geometry else abs(float(candidate_mesh.volume))
+        )
+        volume_error = abs(candidate_volume - target_volume) / max(target_volume, 1e-9) * 100
     valid = valid_solid if require_solid else valid_brep
     diagonal = max(data.diagonal, 1e-9)
     score = (

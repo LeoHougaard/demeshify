@@ -1,6 +1,6 @@
 """Evaluation-only topology diagnostics; never a reconstruction acceptance gate.
 
-For a closed orientable cellular shell, chi = V - E + sum(2 - face_wires).
+For a closed orientable shell with disjoint face wires, chi = V - E + sum(2 - face_wires).
 Seams count once as edges, degenerate pole edges do not count, and face holes
 subtract cells. Ambiguous periodic domains and non-manifold/open shells return
 indeterminate genus rather than a plausible-looking integer.
@@ -22,7 +22,8 @@ from app.step import unowned_geometry_counts
 
 
 def _face_cells(face: cq.Face) -> tuple[int | None, str | None]:
-    wires = len(face.Wires())
+    boundaries = face.Wires()
+    wires = len(boundaries)
     if not wires:
         # No wire does not establish which part of a closed support is used.
         return None, 'face_without_boundary_cells'
@@ -40,7 +41,13 @@ def _face_cells(face: cq.Face) -> tuple[int | None, str | None]:
             for i, (a, b) in enumerate(directions) for c, d in directions[i + 1:])
         if not independent:
             return None, 'uncut_doubly_periodic_domain'
-    return 2 - wires, None
+    cells = 2 - wires
+    if wires > 1 and face.geomType() == "PLANE":
+        # Tangent inner/outer loops can share a native vertex. Each identification
+        # reduces chi(boundary graph) by one, increasing the relative face cell
+        # contribution chi(face) - chi(boundary graph) by one.
+        cells += sum(len(w.Vertices()) for w in boundaries) - len(face.Vertices())
+    return cells, None
 
 
 def shell_topology(shell: cq.Shell) -> dict:

@@ -118,9 +118,9 @@ function rimSetback(points, height, mesh, epsilon) {
   return measured > epsilon && inset[3] - inset[0] <= Math.max(epsilon * 8, measured * 0.1) ? measured : null;
 }
 
-export function recognizeLayered(data, units) {
+export function recognizeLayered(data, units, mesh) {
   if (data.byteLength > 512 * 1024) return null;
-  const mesh = readStl(data, units);
+  mesh ??= readStl(data, units);
   if (!mesh || mesh.coordinates.length / 9 > 10_000) return null;
   const epsilon = Math.max(mesh.diagonal * 5e-7, 1e-7);
   const levels = [];

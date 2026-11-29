@@ -220,3 +220,132 @@ def test_whole_source_cone_survives_before_any_local_or_generic_fit():
     assert len(pieces) == 1 and pieces[0][0].kind == 'cone'
     assert np.array_equal(pieces[0][1], residual)
     assert pieces[0][0].max_error < 1e-8
+
+def test_revolution_axis_jacobian_matches_centered_differences():
+    rng = np.random.default_rng(17)
+    centers = rng.normal(size=(31, 3))
+    normals = rng.normal(size=centers.shape)
+    normals /= np.linalg.norm(normals, axis=1)[:, None]
+    x = np.array([0.3, -0.6, 0.4, 1.2, 0.4, -0.7])
+    scale = 4.0
+    centers[0] = x[3:] + x[:3] * 0.2
+
+    def residual(params):
+        length = np.linalg.norm(params[:3])
+        tangent = np.cross(params[:3] / length, centers - params[3:])
+        radii = np.maximum(np.linalg.norm(tangent, axis=1), scale * 1e-5)
+        return np.r_[np.sum(normals * tangent, axis=1) / radii, 0.1 * (length - 1)]
+
+    step = 1e-7
+    numerical = np.column_stack([
+        (residual(x + delta) - residual(x - delta)) / (2 * step)
+        for delta in np.eye(6) * step
+    ])
+    np.testing.assert_allclose(
+        graph._revolution_normal_jacobian(x, centers, normals, scale),
+        numerical, atol=1e-8, rtol=1e-7,
+    )
+
+
+@pytest.mark.parametrize("alteration", [
+    "none", "two_rings", "curved", "shifted_contact", "exact_cylinder", "offset_axis",
+])
+def test_cone_fillet_requires_matching_contact_and_a_straight_meridian(alteration):
+    # A circular meridian starts tangent to the datum plane and ends with
+    # slope 1/2. Trim one angular sector from the rotated source mesh.
+    angle = np.linspace(0., math.atan(2), 17)
+    profile = list(zip(0.5 * (1 - np.cos(angle)), 3 + 0.5 * np.sin(angle), strict=True))
+    h, radius = profile[-1]
+    offsets = [1.] if alteration == "two_rings" else [.5, 1.]
+    for offset in offsets:
+        bow = .025 if alteration == "curved" and offset == .5 else 0.
+        slope = 0. if alteration == "exact_cylinder" else .5
+        profile.append((h + offset, radius + slope * offset + bow))
+    data, revolution = revolved_source(profile)
+    mesh, axis = data.mesh, revolution.axis
+    # Each row has 48 segments. Use the first twelve in each row.
+    rows = np.arange(len(mesh.faces)).reshape(-1, 96)[:, :24]
+    blend_faces = rows[:16].flatten()
+    flank_faces = rows[16:].flatten()
+    torus = _make_analytic_patch(mesh, graph._AnalyticFit("torus", {
+        "center": .5 * axis, "axis": axis, "major_radius": 3., "minor_radius": .5,
+    }, 0., 0., 0., 0.), blend_faces, 1)
+    plane = SimpleNamespace(origin=np.zeros(3), normal=axis)
+    cylinder = SimpleNamespace(face_indices=flank_faces, max_error=.01)
+    rim = mesh.vertices[:13]
+    contact = mesh.vertices[48 * 16:48 * 16 + 13].copy()
+    if alteration == "shifted_contact":
+        contact += .01 * axis
+    datum = SimpleNamespace(axis=axis, origin=np.zeros(3), max_error=0.)
+    if alteration == "offset_axis":
+        datum.origin += np.cross(axis, [0.1, 0., 0.])
+    result = graph._fit_tangent_cone_fillet(
+        mesh, plane, rim, torus, [cylinder], contact, 1e-3, 5., 1, datum,
+    )
+    if alteration != "none":
+        assert result is None
+        return
+    cone, blend = result
+    assert cone.shared_fillet_trim and math.tan(cone.semi_angle) == pytest.approx(.5)
+    assert np.array_equal(cone.face_indices, flank_faces)
+    assert np.array_equal(blend.face_indices, blend_faces)
+    assert blend.minor_radius == pytest.approx(.5)
+    assert max(cone.max_error, blend.max_error) < 1e-10
+
+
+@pytest.mark.parametrize("tilt_datum", [False, True])
+@pytest.mark.parametrize("annular", [False, True])
+def test_tilted_fillet_seed_uses_opposite_cylinder_to_select_plane(tilt_datum, annular):
+    arc = np.linspace(0, math.atan(2), 17)
+    profile = [(0., 2.5), *zip(.5 * (1 - np.cos(arc)), 3 + .5 * np.sin(arc), strict=True)]
+    h, r = profile[-1]
+    profile.extend([(h + .5, r + .25), (h + 1, r + .5), (h + 2, r + .5)])
+    data, revolution = revolved_source(profile)
+    mesh, axis = data.mesh, revolution.axis
+    rows = np.arange(len(mesh.faces)).reshape(-1, 96)
+    if not annular:
+        rows = rows[:, :24]
+    x, y = graph._plane_basis(axis)
+    plane = graph.PlanarPatch(
+        'plane-001', rows[0], np.unique(mesh.faces[rows[0]]), np.zeros(3),
+        axis, x, y, mesh.area_faces[rows[0]].sum(), [], None,
+    )
+    # Independent torus fits on short sectors can tilt despite a well-defined
+    # adjacent cylinder and plane. The joint solve rechecks every source node.
+    seed_axis = np.cos(.03) * axis + np.sin(.03) * x
+    torus = _make_analytic_patch(mesh, graph._AnalyticFit('torus', dict(
+        center=.5 * axis, axis=seed_axis, major_radius=3., minor_radius=.5,
+    ), 0., .01, 0., 0.), rows[1:17].flatten(), 1)
+    cylinders = []
+    for index, (faces, radius, error) in enumerate([
+        (rows[17:19].flatten(), r, .01), (rows[19], r + .5, 0.),
+    ], 1):
+        cylinders.append(_make_analytic_patch(mesh, graph._AnalyticFit('cylinder', dict(
+            origin=np.zeros(3), axis=axis, radius=radius, start=0., end=h + 2,
+        ), 0., error, 0., 0.), faces, index))
+    if tilt_datum:
+        cylinders[-1].axis = seed_axis
+    owners = np.full(len(mesh.faces), '', dtype=object)
+    revolutions = []
+    if annular:
+        flank = cylinders.pop(0)
+        revolutions.append(replace(
+            revolution, face_indices=flank.face_indices, vertex_indices=flank.vertex_indices,
+            boundary_loops=flank.boundary_loops, max_error=flank.max_error,
+        ))
+    for patch in (plane, torus, *cylinders, *revolutions):
+        owners[patch.face_indices] = patch.patch_id
+    surface = graph.SurfaceGraph(planar_patches=[plane], cylindrical_patches=cylinders,
+                                 toroidal_patches=[torus], revolution_patches=revolutions,
+                                 face_patch_ids=owners)
+    graph._recover_tangent_cone_fillets(mesh, surface, 1e-3, 5.)
+    if tilt_datum:
+        assert not surface.conical_patches
+        expected = revolutions[0] if annular else cylinders[0]
+        assert np.all(owners[rows[17:19]] == expected.patch_id)
+        return
+    assert len(surface.conical_patches) == 1
+    assert not surface.revolution_patches
+    assert surface.conical_patches[0].shared_fillet_trim
+    assert np.all(owners[rows[17:19]] == surface.conical_patches[0].patch_id)
+    assert np.allclose(surface.toroidal_patches[0].axis, axis)

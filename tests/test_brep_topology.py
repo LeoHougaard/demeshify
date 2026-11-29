@@ -49,6 +49,18 @@ def test_sphere_degenerate_pole_edges_are_excluded():
     assert metrics['euler_characteristic'] == 2
 
 
+def test_boss_tangent_to_the_plate_edge_preserves_spherical_shell(tmp_path):
+    base = cq.Workplane('XY').box(10, 8, 3, centered=(True, True, False)).val()
+    boss = cq.Solid.makeCylinder(2, 2, (3, 0, 3))
+    shape = base.fuse(boss).clean()
+    path = tmp_path / 'tangent-boss.step'
+    cq.exporters.export(shape, str(path))
+    recovered = load_step_shape(path)
+    shoulder, = (f for f in recovered.Faces() if len(f.Wires()) == 2)
+    assert len(shoulder.Vertices()) + 1 == sum(len(w.Vertices()) for w in shoulder.Wires())
+    assert topology_metrics(recovered)['signature'] == [[('outer', 2)]]
+
+
 def test_cavity_shell_is_owned_by_its_solid_and_distinct_from_another_body(tmp_path):
     outer = cq.Workplane('XY').box(10, 8, 6)
     cavity = outer.cut(cq.Workplane('XY').box(2, 2, 2)).val()

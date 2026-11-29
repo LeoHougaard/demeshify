@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import shutil
+import tempfile
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -13,6 +14,7 @@ import numpy as np
 import trimesh
 from OCP.BRep import BRep_Builder, BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Curve
+from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
 from OCP.BRepBuilderAPI import (
     BRepBuilderAPI_Copy,
     BRepBuilderAPI_MakeEdge,
@@ -64,6 +66,7 @@ from OCP.gp import (
     gp_Sphere,
     gp_Torus,
 )
+from OCP.Precision import Precision
 from OCP.ShapeAnalysis import ShapeAnalysis_FreeBounds, ShapeAnalysis_Shell
 from OCP.ShapeFix import (
     ShapeFix_Edge,
@@ -99,6 +102,7 @@ from scipy.spatial import cKDTree
 from shapely.geometry import LineString
 
 from .mesh import MeshData, closed_shell_topology, containment_parents, shell_depths
+from .scoring import _local_samples, _point_mesh_distances, _step_mesh
 from .step import load_step_shape, unowned_geometry_counts
 from .step_preview import DegeneratePreviewTriangle, export_stl_preview
 from .surface_graph import (
@@ -462,6 +466,7 @@ def _intersection_edge(
         if basis is not None and basis.IsPeriodic():
             edge_curve = basis
 
+    mesh_length = float(np.sum(np.linalg.norm(np.diff(points, axis=0), axis=1)))
     reverse = False
     if mesh_closed and curve_closed:
         if start is not None and end is not None and start.vertex.IsSame(end.vertex):
@@ -498,6 +503,11 @@ def _intersection_edge(
         last_parameter = float(unwrapped[-1])
         reverse = bool(last_parameter < first_parameter)
         low_parameter, high_parameter = sorted((first_parameter, last_parameter))
+        # On an ill-conditioned intersection spline, one parameter confusion
+        # interval can cover appreciable physical length. Use the source-edge
+        # fallback if OCCT cannot resolve the trim to the fitting tolerance.
+        if (high_parameter - low_parameter) * tolerance <= Precision.PConfusion_s() * mesh_length:
+            return None
         if start is not None and end is not None:
             low_vertex, high_vertex = (
                 (end.vertex, start.vertex) if reverse else (start.vertex, end.vertex)
@@ -516,7 +526,6 @@ def _intersection_edge(
     edge = maker.Edge()
     if reverse:
         edge = _reverse_edge(edge)
-    mesh_length = float(np.sum(np.linalg.norm(np.diff(points, axis=0), axis=1)))
     edge_length = float(cq.Edge(edge).Length())
     length_tolerance = max(tolerance * 10, mesh_length * 0.05)
     if abs(edge_length - mesh_length) > length_tolerance:
@@ -1670,6 +1679,66 @@ def _bounded_periodic_face(
     return None
 
 
+def _cone_with_bore_trims(
+    model: _SurfaceModel, graph: SurfaceGraph, mesh: object, tolerance: float,
+) -> TopoDS_Face | None:
+    """Trim a full cone band where parallel cylindrical bores interrupt an end rim."""
+    patch = model.patch
+    if len(patch.boundary_loops) != 2:
+        return None
+    points = mesh.vertices[patch.vertex_indices]
+    heights = (points - patch.apex) @ patch.axis
+    ends = (heights.min(), heights.max())
+    if sum(np.ptp(loop @ patch.axis) <= tolerance for loop in patch.boundary_loops) != 1:
+        return None
+    boundary = np.vstack(patch.boundary_loops)
+    boundary_heights = (boundary - patch.apex) @ patch.axis
+    covered = (boundary_heights <= ends[0] + tolerance) | (boundary_heights >= ends[1] - tolerance)
+    max_tilt = min(0.01, tolerance / (ends[1] - ends[0]))
+    tools = []
+    for adjacency in graph.adjacency:
+        ids = (adjacency.first_patch_id, adjacency.second_patch_id)
+        if patch.patch_id not in ids:
+            continue
+        curves = np.vstack(adjacency.boundary_curves)
+        axial = (curves - patch.apex) @ patch.axis
+        if any(np.max(np.abs(axial - end)) <= tolerance for end in ends):
+            continue
+        bore = graph.patch(ids[1] if ids[0] == patch.patch_id else ids[0])
+        if not isinstance(bore, CylindricalPatch) or np.linalg.norm(
+            np.cross(bore.axis, patch.axis)
+        ) > max_tilt:
+            return None
+        # Every non-rim border must lie on the cutter and every support node
+        # on the retained side. Proximity alone cannot identify a bore.
+        border_radii = np.linalg.norm(np.cross(curves - bore.origin, bore.axis), axis=1)
+        if np.max(np.abs(border_radii - bore.radius)) > tolerance:
+            return None
+        relative = points - bore.origin
+        if np.min(np.linalg.norm(np.cross(relative, bore.axis), axis=1)) < bore.radius - tolerance:
+            return None
+        boundary_radii = np.linalg.norm(np.cross(boundary - bore.origin, bore.axis), axis=1)
+        covered |= np.abs(boundary_radii - bore.radius) <= tolerance
+        axial = relative @ bore.axis
+        base = bore.origin + (axial.min() - tolerance) * bore.axis
+        tools.append(cq.Solid.makeCylinder(
+            bore.radius, float(np.ptp(axial) + 2 * tolerance), tuple(base), tuple(bore.axis),
+        ))
+    if not tools or not covered.all():
+        return None
+    band = _bounded_periodic_face(model, mesh)
+    if band is None:
+        return None
+    cut = BRepAlgoAPI_Cut(band, cq.Compound.makeCompound(tools).wrapped)
+    if not cut.IsDone():
+        return None
+    faces = cq.Shape.cast(cut.Shape()).Faces()
+    if (len(faces) != 1 or not _usable_face(faces[0].wrapped, tolerance)
+            or not math.isclose(faces[0].Area(), patch.area, rel_tol=0.01)):
+        return None
+    return _orient_face(faces[0].wrapped, patch, mesh)
+
+
 def _spherical_cap_face(
     model: _SurfaceModel,
     mesh: object,
@@ -2180,17 +2249,36 @@ def _analytic_face(
     mesh: object,
     tolerance: float,
 ) -> TopoDS_Face | None:
-    if isinstance(model.patch, ConicalPatch):
-        patch = model.patch
-        points = np.asarray(mesh.vertices[patch.vertex_indices], dtype=float)
-        if _angular_coverage(points, patch.apex, patch.axis) < math.radians(330):
-            # A clipped cone can have several nearby intersection branches.
-            # Its mesh boundary identifies the intended region in UV space;
-            # a valid wire assembled from 3D intersections may enclose a
-            # different region even when every supporting surface fits well.
-            trimmed = _uv_boundary_face(model, mesh, tolerance)
-            if trimmed is not None:
-                return trimmed
+    patch = model.patch
+    if isinstance(patch, ConicalPatch) and not patch.shared_fillet_trim:
+        nodes = np.asarray(mesh.vertices[patch.vertex_indices], dtype=float)
+        if _angular_coverage(nodes, patch.apex, patch.axis) < math.radians(330):
+            # Independent UV chords can leave a crack along an otherwise exact
+            # shared intersection. Check its bounded domain: on clipped cones
+            # an intersection on the wrong branch can also make a valid face.
+            try:
+                face = _shared_edge_face(model, edges, mesh, tolerance)
+                if face is not None and len(cq.Face(face).Wires()) == len(patch.boundary_loops):
+                    source = mesh.submesh([patch.face_indices], append=True)
+                    fitted = _step_mesh(cq.Face(face), tolerance * 0.25)
+                    limit = tolerance * 4
+                    if all(
+                        np.max(_point_mesh_distances(target, _local_samples(probe))) <= limit
+                        for target, probe in ((source, fitted), (fitted, source))
+                    ):
+                        return face
+            except (RuntimeError, ValueError):
+                pass
+            return _uv_boundary_face(model, mesh, tolerance)
+    return _shared_edge_face(model, edges, mesh, tolerance)
+
+
+def _shared_edge_face(
+    model: _SurfaceModel,
+    edges: list[_TrimEdge],
+    mesh: object,
+    tolerance: float,
+) -> TopoDS_Face | None:
     # A UV-bounded cone band carries a generated periodic p-curve which can
     # become self-intersecting when sewing substitutes its circular borders.
     # Trim cones directly with their canonical shared intersection edges.
@@ -2810,8 +2898,11 @@ def _graph_bspline_face_impl(
                 continue
             candidate = fitted.Surface()
             candidate_deviations: list[float] = []
-            for point in validation_points:
-                projection = GeomAPI_ProjectPointOnSurf(_point(point), candidate)
+            # The point overload preserves the original projection tolerance.
+            projection = GeomAPI_ProjectPointOnSurf(_point(validation_points[0]), candidate)
+            for index, point in enumerate(validation_points):
+                if index:
+                    projection.Perform(_point(point))
                 if projection.NbPoints() == 0:
                     candidate_deviations = []
                     break
@@ -3841,6 +3932,8 @@ def build_faceted_brep(
     graph: SurfaceGraph | None = None,
     reason: str = "analytic reconstruction did not pass validation",
     visualization_faceted_patch_ids: list[str] | None = None,
+    *,
+    source_faces: list[TopoDS_Face] | None = None,
 ) -> SurfaceBRepResult:
     """Build an exact manifold B-rep carrier from a watertight source mesh.
 
@@ -3938,7 +4031,7 @@ def build_faceted_brep(
         if not solid_maker.IsDone():
             raise ValueError("Could not construct a solid from source mesh topology")
         solid = solid_maker.Solid()
-        if not BRepCheck_Analyzer(solid).IsValid() or not cq.Shape(solid).isValid():
+        if not BRepCheck_Analyzer(solid).IsValid():
             raise ValueError("Source mesh topology produced an invalid faceted solid")
         solids.append(solid)
     if not solids:
@@ -3955,6 +4048,8 @@ def build_faceted_brep(
         raise ValueError("Source mesh topology produced an invalid faceted compound")
 
     retained_graph = graph or SurfaceGraph()
+    if source_faces is not None:
+        source_faces.extend(faces)
     counts = {
         "plane": len(retained_graph.planar_patches),
         "cylinder": len(retained_graph.cylindrical_patches),
@@ -3986,6 +4081,126 @@ def build_faceted_brep(
         faceted_face_count=len(faces),
         faceted_patch_ids=list(visualization_faceted_patch_ids or []),
         source_mesh_fallback=True,
+    )
+
+
+def _supported_bore_tool(
+    patch: CylindricalPatch, mesh: trimesh.Trimesh, tolerance: float,
+) -> cq.Solid | None:
+    """Bound the cut by two complete, ordered rims of an inward-facing wall."""
+    if len(patch.boundary_loops) != 2 or patch.max_error > tolerance:
+        return None
+    # The two rims also support the axis. Their common plane normal avoids
+    # skewing the tool's ends across flat shoulders on float32 input.
+    rings = [loop[:-1] for loop in patch.boundary_loops]
+    centered = np.vstack([ring - ring.mean(axis=0) for ring in rings])
+    axis = np.linalg.svd(centered, full_matrices=False)[2][-1]
+    radius = patch.radius
+    centers = mesh.triangles_center[patch.face_indices] - patch.origin
+    radial = centers - np.outer(centers @ axis, axis)
+    if np.any(np.einsum("ij,ij->i", radial, mesh.face_normals[patch.face_indices]) >= 0):
+        return None
+    x, y = _plane_basis(axis)
+    heights = []
+    wall_points = mesh.vertices[patch.vertex_indices] - patch.origin
+    wall_heights = wall_points @ axis
+    for loop in patch.boundary_loops:
+        points = loop - patch.origin
+        levels = points @ axis
+        if np.linalg.norm(loop[-1] - loop[0]) > tolerance or np.ptp(levels) > tolerance:
+            return None
+        angles = np.unwrap(np.arctan2(points @ y, points @ x))
+        turns = np.diff(angles)
+        sagitta = radius * (1 - np.cos(np.max(abs(turns)) / 2))
+        if (abs(abs(angles[-1] - angles[0]) - 2 * math.pi) > 1e-6
+                or np.any(turns * (angles[-1] - angles[0]) < -1e-8)
+                or sagitta > radius * 0.01):
+            return None
+        level = float(np.mean(levels))
+        sign = 1 if level > np.mean(wall_heights) else -1
+        rim = patch.vertex_indices[abs(wall_heights - level) <= tolerance]
+        neighbors = np.flatnonzero(np.isin(mesh.faces, rim).sum(axis=1) >= 2)
+        neighbors = np.setdiff1d(neighbors, patch.face_indices)
+        end = float(levels.max() if sign > 0 else levels.min())
+        # At an opening, let the tool run out into the empty side of the
+        # shoulder or chamfer. A cutter cap coincident with an entire
+        # triangulated end plane can split the solid at radial fan edges.
+        if len(neighbors):
+            outward = float(np.min(sign * (mesh.face_normals[neighbors] @ axis)))
+            if outward > 0.1:
+                end += sign * (sagitta + tolerance * 4) / outward
+        heights.append(end)
+    low, high = min(heights), max(heights)
+    if high - low <= tolerance:
+        return None
+    # Clear the source wall's vertices as well as the inscribed chords. A
+    # coincident cutter grazing individual STL nodes leaves zero-width edges.
+    radial_distances = np.linalg.norm(wall_points - np.outer(wall_heights, axis), axis=1)
+    if np.max(abs(radial_distances - radius)) > tolerance:
+        return None
+    cut_radius = float(np.max(radial_distances)) + tolerance
+    return cq.Solid.makeCylinder(
+        cut_radius, high - low, cq.Vector(*(patch.origin + low * axis)), cq.Vector(*axis),
+    )
+
+
+def build_bore_topology_brep(data: MeshData, graph: SurfaceGraph) -> SurfaceBRepResult | None:
+    """Replace supported faceted bore walls after a fitted shell fails closure."""
+    mesh = data.mesh
+    # Dense failures use the bounded, simplified carrier recovery.
+    if (not graph.cylindrical_patches or len(mesh.faces) > 20_000 or mesh.body_count != 1
+            or not mesh.is_watertight or not mesh.is_winding_consistent):
+        return None
+    tolerance = max(data.diagonal * 1e-6, 1e-6)
+    tools = []
+    bores = []
+    for patch in graph.cylindrical_patches:
+        tool = _supported_bore_tool(patch, mesh, min(tolerance, patch.radius * 1e-4))
+        if tool is not None:
+            bores.append(patch)
+            tools.append(tool)
+    if not tools:
+        return None
+    source_faces = []
+    carrier = build_faceted_brep(data, graph, source_faces=source_faces)
+    cutter = cq.Compound.makeCompound(tools)
+    operation = BRepAlgoAPI_Cut(carrier.shape.wrapped, cutter.wrapped)
+    if not operation.IsDone():
+        return None
+    # Every bore wall must disappear. Reject cuts which reach a distinct
+    # feature, even if removing it would be invisible to sampled deviations.
+    walls = np.concatenate([p.face_indices for p in bores])
+    touching = np.any(np.isin(mesh.faces, np.unique(mesh.faces[walls])), axis=1)
+    if (not all(operation.IsDeleted(source_faces[i]) for i in walls)
+            or any(operation.IsDeleted(face) or not operation.Modified(face).IsEmpty()
+                   for i, face in enumerate(source_faces) if not touching[i])):
+        return None
+    merger = ShapeUpgrade_UnifySameDomain(operation.Shape(), True, True, False)
+    merger.SetLinearTolerance(carrier.sewing_tolerance)
+    merger.SetAngularTolerance(1e-8)
+    merger.Build()
+    shape = cq.Shape.cast(merger.Shape())
+    faces = shape.Faces()
+    if (not shape.isValid() or len(shape.Solids()) != 1 or len(shape.Shells()) != 1
+            or sum(face.geomType() == "CYLINDER" for face in faces) != len(bores)):
+        return None
+    vertices, edges = len(shape.Vertices()), len(shape.Edges())
+    # Planar and cylindrical faces have no degenerate pole edges. Include
+    # inner wires so the through-hole count survives union of coplanar faces.
+    if vertices - edges + sum(2 - len(f.Wires()) for f in faces) != mesh.euler_number:
+        return None
+    recovered = {p.patch_id for p in bores}
+    residual = [p.patch_id for p in graph.patches if p.patch_id not in recovered]
+    return SurfaceBRepResult(
+        shape=shape, graph=graph, surface_counts={"cylinder": len(bores)},
+        face_count=len(faces), solid_count=1, free_edge_count=0,
+        sewing_tolerance=tolerance, valid=True, closed=True,
+        topology_vertex_count=vertices, topology_edge_count=edges,
+        faceted_fallback=True, faceted_patch_count=len(residual),
+        faceted_face_count=len(faces) - len(bores),
+        faceted_patch_ids=residual,
+        warnings=[f"Recovered bore walls as editable cylinders ({len(bores)}). "
+                  "Other regions retain source facets."],
     )
 
 
@@ -4698,6 +4913,58 @@ def _nest_closed_solids(solids: list[cq.Solid], tolerance: float) -> cq.Shape:
     return assembled[0] if len(assembled) == 1 else cq.Compound.makeCompound(assembled)
 
 
+def build_spherical_blend_brep(data: MeshData) -> SurfaceBRepResult | None:
+    """Recover tangent caps, drilled transitions and ruled sheets as one shell."""
+    from .chart_trims import chart_graph, trim_charts
+    from .spherical_blends import spherical_charts
+
+    if (
+        not data.report.watertight
+        or data.report.body_count != 1
+        or not 0 < len(data.mesh.faces) < 20_000
+    ):
+        return None
+    graph = detect_surface_graph(data)
+    if not graph.freeform_patches or not graph.conical_patches or graph.toroidal_patches:
+        return None
+    charts = spherical_charts(data, graph)
+    if not charts:
+        return None
+    tolerance = max(data.diagonal * 0.00008, 1e-7)
+    faces = trim_charts(data.mesh, charts, tolerance)
+    sewing, solids = _sew_faces(faces, tolerance)
+    if len(solids) != 1 or sewing.NbMultipleEdges():
+        return None
+    shape = cq.Shape.cast(solids[0])
+    if shape.Volume() < 0:
+        shape = cq.Shape.cast(shape.wrapped.Reversed())
+    if not shape.isValid() or abs(shape.Volume() - data.mesh.volume) > 0.02 * abs(data.mesh.volume):
+        return None
+    # Each trimmed chart is a disk with zero or more inner wires. Sewing
+    # must preserve the complete cell complex, including drilled passages.
+    solid_faces = shape.Faces()
+    vertices, edges = len(shape.Vertices()), len(shape.Edges())
+    euler = vertices - edges + sum(2 - len(face.Wires()) for face in solid_faces)
+    if len(solid_faces) != len(faces) or euler != data.mesh.euler_number:
+        return None
+    charted = chart_graph(data.mesh, charts, tolerance)
+    charted.source_face_indices = data.source_face_indices
+    return SurfaceBRepResult(
+        shape=shape,
+        graph=charted,
+        surface_counts=dict(Counter(chart.kind for chart in charts)),
+        face_count=len(solid_faces),
+        solid_count=1,
+        free_edge_count=0,
+        sewing_tolerance=tolerance,
+        valid=True,
+        closed=True,
+        topology_vertex_count=vertices,
+        topology_edge_count=edges,
+        point_fitted_face_count=len(charted.freeform_patches),
+    )
+
+
 def build_surface_brep(
     data: MeshData,
     progress_callback: Callable[[str], None] | None = None,
@@ -4877,6 +5144,14 @@ def _build_surface_brep_single(
             continue
         model = models.get(patch.patch_id)
         if model is not None:
+            if isinstance(patch, ConicalPatch):
+                try:
+                    trimmed = _cone_with_bore_trims(model, graph, data.mesh, tolerance)
+                except Exception:
+                    trimmed = None
+                if trimmed is not None:
+                    faces.append(trimmed)
+                    continue
             if isinstance(patch, ToroidalPatch) and patch.boundary_loops:
                 try:
                     face = (
@@ -5479,6 +5754,30 @@ def _build_surface_brep_single(
     )
 
 
+def _rejoin_split_exchange(shape: cq.Shape, step_path: Path) -> cq.Shape | None:
+    """Repair a STEP exchange that split one sewn solid along a shared face."""
+    solids = shape.Solids()
+    if len(solids) < 2 or not shape.isValid() or unowned_geometry_counts(shape):
+        return None
+    try:
+        volume = sum(solid.Volume() for solid in solids)
+        rejoined = solids[0].fuse(*solids[1:]).clean()
+        if (len(rejoined.Solids()) != 1 or not rejoined.isValid()
+                or abs(rejoined.Volume() - volume) > volume * 1e-6):
+            return None
+        with tempfile.TemporaryDirectory(dir=step_path.parent, prefix="step-rejoin-") as temporary:
+            candidate = Path(temporary) / step_path.name
+            cq.exporters.export(rejoined, str(candidate))
+            reopened = load_step_shape(candidate)
+            if (len(reopened.Solids()) != 1 or not reopened.isValid()
+                    or unowned_geometry_counts(reopened)):
+                return None
+            candidate.replace(step_path)
+        return reopened
+    except Exception:
+        return None
+
+
 def export_surface_brep(
     result: SurfaceBRepResult,
     directory: Path,
@@ -5507,6 +5806,15 @@ def export_surface_brep(
             )
         except Exception:
             exchange_valid = False
+        if not exchange_valid and roundtrip is not None and result.solid_count == 1:
+            rejoined = _rejoin_split_exchange(roundtrip, step_path)
+            if rejoined is not None:
+                roundtrip = rejoined
+                result.shape = rejoined
+                result.joined_shape = rejoined
+                result.face_count = len(rejoined.Faces())
+                exchange_valid = True
+                result.warnings.append("Rejoined solid regions separated by STEP exchange.")
         if not exchange_valid:
             # Kernel-valid periodic faces can still fail while their p-curves
             # are translated into STEP. Never advertise that artifact as a

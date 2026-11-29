@@ -90,6 +90,28 @@ def test_surface_graph_recognizes_arbitrary_axis_cylinder() -> None:
     _assert_complete_partition(graph, len(mesh.faces))
 
 
+@pytest.mark.parametrize("has_wall", [True, False])
+def test_tangent_bend_distinguishes_a_flat_wall_from_uniform_chords(has_wall: bool) -> None:
+    run = [0] * 8 if has_wall else []
+    angles = np.deg2rad([60, *run, 0.6, 1.2, 1.8, 2.4, 3, 3.6])
+    steps = np.column_stack((np.cos(angles), np.sin(angles)))
+    profile = np.vstack(([0, 0], np.cumsum(steps, axis=0)))
+    vertices = [(x, y, z) for x, z in profile for y in range(5)]
+    faces = []
+    for panel in range(len(angles)):
+        for row in range(4):
+            a = panel * 5 + row
+            faces.extend(((a, a + 5, a + 6), (a, a + 6, a + 1)))
+    mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+    graph = detect_surface_graph(_mesh_data(mesh), distance_tolerance=0.009)
+
+    if has_wall:
+        assert any(set(p.face_indices) == set(range(8, 72)) for p in graph.planar_patches)
+    else:
+        assert all(max(p.face_indices) < 8 for p in graph.planar_patches)
+    _assert_complete_partition(graph, len(mesh.faces))
+
+
 def test_coarse_cylinder_facets_compete_as_one_point_fitted_surface() -> None:
     mesh = trimesh.creation.cylinder(radius=3.0, height=8.0, sections=16)
 
@@ -359,3 +381,40 @@ def test_plane_relations_use_tolerance_gated_exact_fraction_snap() -> None:
     ratio = (positions[1] - positions[0]) / (positions[2] - positions[0])
     assert ratio == pytest.approx(1.0 / 3.0, abs=1e-12)
     assert all(patch.max_error <= 1e-3 for patch in patches)
+
+
+def test_tangent_sphere_and_cylinder_keep_their_shared_boundary():
+    from app.chart_trims import trim_charts
+    from app.spherical_blends import spherical_charts
+
+    # The sphere meets the cylinder tangentially at z=0. Edge-angle
+    # segmentation alone returns one chart across that boundary.
+    angles = np.linspace(-0.8, 0.8, 25)
+    latitudes = np.linspace(0, 0.65, 10)
+    heights = np.r_[-2.0, 5 * np.sin(latitudes)]
+    radii = np.r_[5.0, 5 * np.cos(latitudes)]
+    rows = np.stack(
+        [
+            np.column_stack((r * np.cos(angles), r * np.sin(angles), np.full_like(angles, z)))
+            for r, z in zip(radii, heights, strict=True)
+        ]
+    )
+    grid = np.arange(len(heights) * len(angles)).reshape(len(heights), len(angles))
+    a, b, c, d = grid[:-1, :-1], grid[:-1, 1:], grid[1:, 1:], grid[1:, :-1]
+    triangles = np.concatenate(
+        (np.stack((a, b, c), axis=-1).reshape(-1, 3), np.stack((a, c, d), axis=-1).reshape(-1, 3))
+    )
+    np.random.default_rng(7).shuffle(triangles)
+    mesh = trimesh.Trimesh(vertices=rows.reshape(-1, 3), faces=triangles, process=False)
+    axis_hint = SimpleNamespace(kind="cylinder", axis=np.array([0.0, 0.0, 1.0]))
+    seeds = SimpleNamespace(planar_patches=[], cylindrical_patches=[axis_hint], conical_patches=[])
+
+    charts = spherical_charts(_mesh_data(mesh), seeds)
+    assert sorted(chart.kind for chart in charts) == ["cylinder", "sphere"]
+    for chart in charts:
+        above = mesh.triangles_center[:, 2] > 0
+        expected = np.flatnonzero(above if chart.kind == "sphere" else ~above)
+        np.testing.assert_array_equal(np.sort(chart.faces), expected)
+        assert chart.radius == pytest.approx(5)
+    faces = trim_charts(mesh, charts, tolerance=0.001)
+    assert {cq.Face(face).geomType() for face in faces} == {"CYLINDER", "SPHERE"}

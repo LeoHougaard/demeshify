@@ -65,7 +65,11 @@ def closest_points_on_mesh(p, v, f):
     if not len(triangles):
         raise ValueError("Closest point requires a nonempty mesh")
     centers = triangles.mean(axis=1)
-    radii = np.maximum.reduce([np.linalg.norm(triangles[:, k] - centers, axis=1) for k in range(3)])
+    lower = triangles.min(axis=1)
+    upper = triangles.max(axis=1)
+    # Allow coordinate-scale roundoff when comparing a box bound to the
+    # projected distance, including on meshes translated far from the origin.
+    slack = 32 * np.finfo(float).eps * max(1., np.abs(triangles).max())
     # Seed each query with a real triangle. A face capable of improving
     # its distance has its center within best_distance + face_radius.
     tree = cKDTree(centers)
@@ -76,42 +80,52 @@ def closest_points_on_mesh(p, v, f):
         rows = slice(start, start + _PAIR_BUDGET)
         distances[rows], bary[rows] = _project(points[rows], triangles[faces[rows]])
 
-    # Separate scales so one large face cannot inflate every search sphere.
-    exponents = np.frexp(radii)[1]
-    order = np.argsort(exponents, kind="stable")
-    groups = np.split(order, np.flatnonzero(np.diff(exponents[order])) + 1)
-    for group in groups:
-        tree = cKDTree(centers[group])
-        radius = radii[group].max()
-        for start in range(0, len(points), 1024):
-            stop = min(start + 1024, len(points))
-            pblock = points[start:stop]
-            bounds = (distances[start:stop] + radius) * (1 + 8 * np.finfo(float).eps)
-            counts = tree.query_ball_point(pblock, bounds, return_length=True)
-            totals = np.r_[0, counts.cumsum()]
-            i = 0
-            while i < len(counts):
-                # A single probe may overlap every face. Its index list
-                # costs O(faces), but projection temporaries stay bounded.
-                j = max(i + 1, totals.searchsorted(totals[i] + _PAIR_BUDGET, side="right") - 1)
-                if totals[j] > totals[i]:
-                    hits = tree.query_ball_point(pblock[i:j], bounds[i:j], return_sorted=False)
-                    ids = group[np.concatenate(hits).astype(np.intp)]
-                    rows = np.repeat(np.arange(start + i, start + j), counts[i:j])
-                    for k in range(0, len(ids), _PAIR_BUDGET):
-                        cand = ids[k : k + _PAIR_BUDGET]
-                        q = rows[k : k + _PAIR_BUDGET]
-                        d, w = _project(points[q], triangles[cand])
-                        # Reduce repeated query indices before assigning.
-                        first = np.r_[0, np.flatnonzero(np.diff(q)) + 1]
-                        minimum = np.minimum.reduceat(d, first)
-                        winning = np.flatnonzero(
-                            d == np.repeat(minimum, np.diff(np.r_[first, len(q)]))
-                        )
-                        winning = winning[np.r_[True, np.diff(q[winning]) != 0]]
-                        win = winning[d[winning] < distances[q[winning]]]
-                        distances[q[win]], faces[q[win]], bary[q[win]] = d[win], cand[win], w[win]
-                i = j
+    # Adjacent leaves in the centroid tree are spatially clustered. Build
+    # enclosing boxes bottom-up, including each triangle's full extent.
+    order = tree.indices
+    levels = [(lower[order], upper[order])]
+    while len(levels[-1][0]) > 1:
+        lo, hi = levels[-1]
+        parent_lo, parent_hi = lo[::2].copy(), hi[::2].copy()
+        pairs = len(lo) // 2
+        np.minimum(parent_lo[:pairs], lo[1::2], out=parent_lo[:pairs])
+        np.maximum(parent_hi[:pairs], hi[1::2], out=parent_hi[:pairs])
+        levels.append((parent_lo, parent_hi))
+
+    # Traverse a level for many probes at once. Split wide frontiers so
+    # even overlapping or degenerate faces have bounded temporary storage.
+    for start in range(0, len(points), min(1024, _PAIR_BUDGET)):
+        rows = np.arange(start, min(start + min(1024, _PAIR_BUDGET), len(points)))
+        stack = [(len(levels) - 1, rows, np.zeros_like(rows))]
+        while stack:
+            level, q, nodes = stack.pop()
+            lo, hi = levels[level]
+            offsets = np.maximum(lo[nodes] - points[q], points[q] - hi[nodes])
+            np.maximum(offsets, 0, out=offsets)
+            keep = _dot(offsets, offsets) <= (distances[q] + slack) ** 2
+            q, nodes = q[keep], nodes[keep]
+            if not len(q):
+                continue
+            if level:
+                children = (2 * nodes[:, None] + np.arange(2)).ravel()
+                child_rows = np.repeat(q, 2)
+                valid = children < len(levels[level - 1][0])
+                children, child_rows = children[valid], child_rows[valid]
+                for k in range(0, len(children), _PAIR_BUDGET):
+                    tile = slice(k, k + _PAIR_BUDGET)
+                    stack.append((level - 1, child_rows[tile], children[tile]))
+                continue
+            cand = order[nodes]
+            keep = cand != faces[q]
+            cand, q = cand[keep], q[keep]
+            if len(q):
+                d, w = _project(points[q], triangles[cand])
+                first = np.r_[0, np.flatnonzero(np.diff(q)) + 1]
+                minimum = np.minimum.reduceat(d, first)
+                winning = np.flatnonzero(d == np.repeat(minimum, np.diff(np.r_[first, len(q)])))
+                winning = winning[np.r_[True, np.diff(q[winning]) != 0]]
+                win = winning[d[winning] < distances[q[winning]]]
+                distances[q[win]], faces[q[win]], bary[q[win]] = d[win], cand[win], w[win]
     return distances, faces, bary
 
 

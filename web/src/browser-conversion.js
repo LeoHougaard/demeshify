@@ -77,7 +77,11 @@ function run(file, units, { mode, onProgress, signal }, reason = '') {
           const files = Object.fromEntries(Object.entries(data.files).map(([name, bytes]) => [
             name, new Blob([bytes], { type: contentTypes[name.split('.').at(-1)] }),
           ]));
-          finish(null, { report: data.report, files });
+          const preview = data.files['reconstruction.stl'];
+          // STLLoader takes an entire ArrayBuffer. Fall back to the Blob for subviews.
+          const previewBuffer = preview && preview.byteLength === preview.buffer.byteLength
+            ? preview.buffer : undefined;
+          finish(null, { report: data.report, files, previewBuffer });
           break;
         }
         case 'error':

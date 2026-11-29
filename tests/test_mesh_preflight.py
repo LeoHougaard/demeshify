@@ -74,3 +74,19 @@ def test_cleanup_keeps_overlay_indices_attached_to_original_triangles(tmp_path):
     assert graph["visualization"]["faceted_source_face_indices"] == [
         index for index in range(13) if index != 4
     ]
+
+def test_exact_merge_preserves_first_signed_zero(tmp_path):
+    triangles = np.array([
+        [[-0.0, 0, 0], [1, 0, 0], [0, 1, 0]],
+        [[0.0, 0, 0], [0, 1, 0], [-1, 0, 0]],
+    ])
+    path = tmp_path / "signed-zero.stl"
+    trimesh.Trimesh(
+        vertices=triangles.reshape(-1, 3), faces=np.arange(6).reshape(2, 3), process=False,
+    ).export(path)
+
+    data = load_mesh(path, path.name)
+
+    assert len(data.mesh.vertices) == 4
+    assert np.signbit(data.mesh.vertices[0, 0])
+    assert data.mesh.faces.tolist() == [[0, 1, 2], [0, 2, 3]]

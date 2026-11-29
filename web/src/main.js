@@ -342,10 +342,10 @@ class MeshViewer {
     const rawBox = rawGeometry.boundingBox;
     const rawSize = rawBox.getSize(new THREE.Vector3());
     this.sourceDimensions = rawSize.toArray();
-    const topologyGeometry = rawGeometry.clone();
-    topologyGeometry.deleteAttribute("normal");
+    // Creased shading below regenerates normals from triangle positions.
+    rawGeometry.deleteAttribute("normal");
     const weldedGeometry = mergeVertices(
-      topologyGeometry,
+      rawGeometry,
       Math.max(rawSize.length() * 1e-7, 1e-8),
     );
     // STL stores independent triangle normals, so computeVertexNormals alone
@@ -417,7 +417,6 @@ class MeshViewer {
       document.querySelector("#inputTriangleLegendStatus").textContent =
         `${sourceTriangleCount.toLocaleString()} triangles`;
     }
-    topologyGeometry.dispose();
     weldedGeometry.dispose();
     if (resetCamera || !hadMesh) this.fitView();
     this.render();
@@ -478,7 +477,7 @@ class MeshViewer {
     this.surfaceOverlay = null;
   }
 
-  showSurfaceOverlay(surfaceGraph, sourceBuffer, unitScale = 1) {
+  showSurfaceOverlay(surfaceGraph, sourcePositions, unitScale = 1) {
     this.clearSurfaceOverlay();
     if (!this.mesh || !this.modelCenter) return { boundaryCount: 0, triangleCount: 0 };
 
@@ -519,9 +518,6 @@ class MeshViewer {
     }
 
     const requestedFaces = visualization.faceted_source_face_indices || [];
-    const sourceGeometry = sourceBuffer && requestedFaces.length && !visualization.global_faceted_fallback
-      ? new STLLoader().parse(sourceBuffer) : null;
-    const sourcePositions = sourceGeometry?.getAttribute("position");
     const sourceFaceCount = Math.floor((sourcePositions?.count || 0) / 3);
     if (visualization.global_faceted_fallback) {
       const wireframe = new THREE.Mesh(
@@ -572,7 +568,6 @@ class MeshViewer {
         );
       }
     }
-    sourceGeometry?.dispose();
 
     this.surfaceOverlay = group;
     this.scene.add(group);
@@ -1481,7 +1476,7 @@ button.addEventListener("click", async () => {
       document.querySelector("#cancelConversion").classList.remove("hidden");
       const { convertInBrowser } = await import("./browser-conversion.js");
       if (signal.aborted) return;
-      const { report, files } = await convertInBrowser(selectedFile, document.querySelector("#units").value, {
+      const { report, files, previewBuffer } = await convertInBrowser(selectedFile, document.querySelector("#units").value, {
         mode: document.querySelector("#engine").value,
         onProgress: renderReconstructionProgress,
         signal,
@@ -1489,7 +1484,7 @@ button.addEventListener("click", async () => {
       if (signal.aborted) return;
       document.querySelector("#cancelConversion").classList.add("hidden");
       for (const [name, blob] of Object.entries(files)) localUrls.set(name, URL.createObjectURL(blob));
-      await renderResult(report, { selectionVersion });
+      await renderResult(report, { selectionVersion, previewBuffer });
       return;
     }
     const form = new FormData();
@@ -1545,7 +1540,10 @@ async function renderResult(report, options = {}) {
   const surfaceFallback = Boolean(surfaceMode && report.surface.faceted_fallback);
   const verifiedFallback = Boolean(surfaceFallback && report.surface.fallback_geometry_verified);
   const exactFacets = verifiedFallback && report.implementation === "faceted";
-  const partialRecovery = verifiedFallback && report.implementation === "hybrid";
+  const partialRecovery = verifiedFallback && (
+    report.implementation === "hybrid"
+    || (!report.surface.source_mesh_fallback && report.surface.brep_face_count > report.surface.faceted_face_count)
+  );
   const semantic = report.plan?.representation !== "sampled_approximation";
   document.querySelector("#resultTitle").textContent = complete
     ? surfaceMode
@@ -1610,7 +1608,10 @@ async function renderResult(report, options = {}) {
       ? `${featureCount} features`
       : baseLabels[report.plan?.base?.kind] || "Parametric solid";
   document.querySelector("#constructionUnit").textContent = surfaceMode
-    ? partialRecovery ? "Planes merged"
+    ? partialRecovery
+      ? report.implementation === "hybrid"
+        ? (report.surface.surface_counts.cylinder ? "Bores recovered" : "Planes merged")
+        : "Surfaces recovered"
     : exactFacets ? "Source STL triangles" : surfaceFallback
       ? `${report.surface.brep_face_count} B-rep faces · ${report.surface.faceted_face_count} fallback`
       : `${report.surface.brep_face_count} fitted B-rep faces`
@@ -1717,7 +1718,9 @@ async function renderResult(report, options = {}) {
         report.surface.closed
           ? report.surface.faceted_fallback
             ? partialRecovery
-              ? "Closed solid with merged planar faces"
+              ? report.implementation === "hybrid"
+                ? (report.surface.surface_counts.cylinder ? "Closed solid with cylindrical bores and planar faces" : "Closed solid with merged planar faces")
+                : "Closed hybrid analytic/conforming-facet solid"
               : report.surface.source_mesh_fallback
               ? report.surface.simplified_fallback
                 ? "Closed faceted solid from a reduced mesh"
@@ -1825,11 +1828,14 @@ async function renderResult(report, options = {}) {
       featureEditor.classList.add("hidden");
     }
     try {
-      const response = await fetch(artifactUrl("reconstruction.stl", `?revision=${report.plan?.revision || 0}`), {
-        cache: "no-store",
-      });
-      if (!response.ok) throw new Error();
-      const outputBuffer = await response.arrayBuffer();
+      let outputBuffer = options.previewBuffer;
+      if (!outputBuffer) {
+        const response = await fetch(artifactUrl("reconstruction.stl", `?revision=${report.plan?.revision || 0}`), {
+          cache: "no-store",
+        });
+        if (!response.ok) throw new Error();
+        outputBuffer = await response.arrayBuffer();
+      }
       if (!current()) return;
       outputViewer ||= new MeshViewer(outputCanvas, 0x8ebbd2);
       await outputViewer.load(outputBuffer);
@@ -1846,18 +1852,19 @@ async function renderResult(report, options = {}) {
       outputCanvas.classList.add("hidden");
       document.querySelector("#previewSubtitle").textContent = "Preview unavailable · STEP export ready";
     }
-    let sourceMeshBuffer = null;
+    let sourcePositions = null;
     try {
       if (browserLocal) {
-        if (inputViewer && selectedFile.size <= MAX_PREVIEW_BYTES) sourceMeshBuffer = await selectedFile.arrayBuffer();
+        if (selectedDimensions) sourcePositions = inputViewer.mesh.geometry.getAttribute("position");
       } else {
         const sourceResponse = await fetch(`${fileBase}/input.stl`, { cache: "no-store" });
         if (!current()) return;
         if (sourceResponse.ok && Number(sourceResponse.headers.get("content-length")) <= MAX_PREVIEW_BYTES) {
-          sourceMeshBuffer = await sourceResponse.arrayBuffer();
+          const buffer = await sourceResponse.arrayBuffer();
           if (!current()) return;
           inputViewer ||= new MeshViewer(inputCanvas, 0x8ebbd2);
-          await inputViewer.load(sourceMeshBuffer.slice(0));
+          await inputViewer.load(buffer);
+          sourcePositions = inputViewer.mesh.geometry.getAttribute("position");
         } else {
           await sourceResponse.body?.cancel();
         }
@@ -1874,7 +1881,7 @@ async function renderResult(report, options = {}) {
           if (!current()) return;
           const overlay = outputViewer.showSurfaceOverlay(
             surfaceGraph,
-            sourceMeshBuffer,
+            sourcePositions,
             Number(report.mesh.unit_scale) || 1,
           );
           document.querySelector("#surfaceBoundaryLabel").textContent = overlay.hasStepEdges
@@ -1892,8 +1899,8 @@ async function renderResult(report, options = {}) {
         surfaceLegend.classList.add("hidden");
       }
     }
-    viewTabs.classList.toggle("hidden", !sourceMeshBuffer || outputCanvas.classList.contains("hidden"));
-    viewTabs.querySelector('[data-view="input"]').disabled = !sourceMeshBuffer;
+    viewTabs.classList.toggle("hidden", !sourcePositions || outputCanvas.classList.contains("hidden"));
+    viewTabs.querySelector('[data-view="input"]').disabled = !sourcePositions;
     [...viewTabs.children].forEach((item) => {
       const active = item.dataset.view === "output";
       item.classList.toggle("active", active);

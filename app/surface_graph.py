@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from copy import copy
+from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from typing import Literal, TypeAlias
 
@@ -97,6 +98,7 @@ class ConicalPatch:
     rms_error: float
     max_error: float
     normal_error_degrees: float
+    shared_fillet_trim: bool = False
     kind: Literal["cone"] = field(default="cone", init=False)
 
 
@@ -594,6 +596,31 @@ def _fit_linear_extrusion_patch(
     )
 
 
+def _revolution_normal_jacobian(
+    parameters: np.ndarray, centers: np.ndarray, normals: np.ndarray, scale: float,
+) -> np.ndarray:
+    raw_axis = parameters[:3]
+    length = max(float(np.linalg.norm(raw_axis)), 1e-12)
+    axis = raw_axis / length
+    # Shifting the origin along the axis leaves the cross product invariant.
+    offsets = centers - parameters[3:]
+    tangents = np.cross(axis, offsets)
+    radii = np.linalg.norm(tangents, axis=1)
+    floor = scale * 1e-5
+    denominator = np.maximum(radii, floor)
+    projection = np.einsum("ij,ij->i", normals, tangents) / denominator**2
+    projection[radii <= floor] = 0.0
+    gradient = (normals - projection[:, None] * tangents) / denominator[:, None]
+    axis_gradient = np.cross(offsets, gradient)
+    jac = np.zeros((len(centers) + 1, 6))
+    if length > 1e-12:
+        axis_gradient -= np.outer(axis_gradient @ axis, axis)
+        jac[-1, :3] = 0.1 * axis
+    jac[:-1, :3] = axis_gradient / length
+    jac[:-1, 3:] = np.cross(axis, gradient)
+    return jac
+
+
 def _fit_surface_of_revolution_patch(
     mesh: object,
     face_indices: np.ndarray,
@@ -660,6 +687,7 @@ def _fit_surface_of_revolution_patch(
             fitted = least_squares(
                 objective,
                 np.r_[initial_axis, initial_origin],
+                jac=lambda x: _revolution_normal_jacobian(x, centers, normals, scale),
                 bounds=(lower, upper),
                 max_nfev=300,
                 loss="soft_l1",
@@ -967,6 +995,99 @@ def _piecewise_linear_axis_regions(
                 return []
         result.append((fit, component))
     return result if any(fit.kind == "cone" for fit, _ in result) else []
+
+
+def _blended_cone_regions(
+    data: MeshData, indices: np.ndarray, loops: list[np.ndarray],
+    tolerance: float, normal_tolerance_degrees: float, minimum_area: float,
+) -> list[tuple[_AnalyticFit, np.ndarray]]:
+    """Split a straight meridian and a round at their shared source ring."""
+    if len(loops) != 2 or any(len(loop) < 9 for loop in loops):
+        return []
+    precision = min(tolerance * 0.1, data.diagonal * 1e-6)
+    rim = loops[0][:-1]
+    origin = np.mean(rim, axis=0)
+    _, _, frame = np.linalg.svd(rim - origin, full_matrices=False)
+    axis = frame[-1]
+    # Fit a common axis to the first circular rim. Require both loops to be
+    # closed, planar circles about this axis before interpreting axial rows.
+    xy = (rim - origin) @ frame[:2].T
+    offsets = np.linalg.lstsq(
+        np.column_stack((2 * xy, np.ones(len(xy)))), np.sum(xy**2, axis=1), rcond=None,
+    )[0][:2]
+    origin += offsets @ frame[:2]
+    for loop in loops:
+        relative = loop - origin
+        radii = np.linalg.norm(relative @ frame[:2].T, axis=1)
+        if (np.linalg.norm(loop[0] - loop[-1]) > precision
+                or np.ptp(relative @ axis) > precision or np.ptp(radii) > precision):
+            return []
+    mesh = data.mesh
+    vertices, inverse = np.unique(mesh.faces[indices], return_inverse=True)
+    relative = mesh.vertices[vertices] - origin
+    heights = relative @ axis
+    planar = relative @ frame[:2].T
+    radii = np.linalg.norm(planar, axis=1)
+    angles = np.arctan2(planar[:, 1], planar[:, 0])
+    order = np.argsort(heights)
+    rows = np.split(order, np.flatnonzero(np.diff(heights[order]) > precision) + 1)
+    if len(rows) < 6:
+        return []
+    profile = np.empty((len(rows), 2))
+    labels = np.empty(len(vertices), dtype=int)
+    for number, row in enumerate(rows):
+        if len(row) < 8 or np.ptp(radii[row]) > precision or np.ptp(heights[row]) > precision:
+            return []
+        ordered_angles = np.sort(angles[row])
+        gaps = np.diff(np.r_[ordered_angles, ordered_angles[0] + math.tau])
+        if np.max(gaps) > math.radians(30):
+            return []
+        profile[number] = heights[row].mean(), radii[row].mean()
+        labels[row] = number
+    face_rows = labels[inverse.reshape(-1, 3)]
+    if np.any(np.ptp(face_rows, axis=1) != 1):
+        return []
+    for reverse in (False, True):
+        meridian = profile[::-1] if reverse else profile
+        line = meridian[1] - meridian[0]
+        delta = meridian - meridian[0]
+        errors = np.abs(delta[:, 0] * line[1] - delta[:, 1] * line[0])
+        departures = np.flatnonzero(errors > precision * np.linalg.norm(line))
+        if not len(departures):
+            continue
+        last = int(departures[0]) - 1
+        if last < 2 or len(rows) - last < 4:
+            continue
+        if reverse:
+            mask = face_rows.min(axis=1) >= len(rows) - 1 - last
+        else:
+            mask = face_rows.max(axis=1) <= last
+        straight, rounded = indices[mask], indices[~mask]
+        if min(mesh.area_faces[straight].sum(), mesh.area_faces[rounded].sum()) < minimum_area:
+            continue
+        cone = _fit_component(
+            data, straight, tolerance, normal_tolerance_degrees, allowed_kinds=("cone",),
+        )
+        if cone is None or cone.max_error > tolerance * 0.1:
+            continue
+        # The circle in the axial/radial plane fixes the torus's center and
+        # both radii, including when only its inner flank was tessellated.
+        arc = meridian[last:]
+        matrix = np.column_stack((2 * arc, np.ones(len(arc))))
+        params, _, rank, _ = np.linalg.lstsq(matrix, np.sum(arc**2, axis=1), rcond=None)
+        center_height, major_radius, constant = params
+        radius_squared = constant + center_height**2 + major_radius**2
+        if (rank != 3 or not 0 < radius_squared <= data.diagonal**2
+                or not 0 < major_radius <= 2 * data.diagonal):
+            continue
+        torus = _validated_torus_fit(
+            mesh.vertices[np.unique(mesh.faces[rounded])], mesh.triangles_center[rounded],
+            mesh.face_normals[rounded], origin + center_height * axis, axis,
+            major_radius, math.sqrt(radius_squared), tolerance, normal_tolerance_degrees,
+        )
+        if torus is not None and torus.max_error <= precision:
+            return [(cone, straight), (torus, rounded)]
+    return []
 
 
 def _coaxial_profile_regions(
@@ -1806,6 +1927,38 @@ def _torus_errors(
     return np.hypot(radial - major_radius, axial) - minor_radius
 
 
+def _torus_jacobian(
+    parameters: np.ndarray, points: np.ndarray, distance_tolerance: float
+) -> np.ndarray:
+    relative = points - parameters[:3]
+    raw_axis = parameters[3:6]
+    length = float(np.linalg.norm(raw_axis))
+    scale = max(length, 1e-15)
+    axis = raw_axis / scale
+    major, minor = np.exp(parameters[6:8])
+    axial = relative @ axis
+    planar = relative - np.outer(axial, axis)
+    radial = np.linalg.norm(planar, axis=1)
+    tube = np.hypot(radial - major, axial)
+    # Use zero subgradients at the axis and the tube centerline.
+    radial_unit = planar / np.where(radial > 0, radial, 1.0)[:, None]
+    denominator = np.where(tube > 0, tube, 1.0)
+    dr = (radial - major) / denominator
+    dz = axial / denominator
+    planar_gradient = dr[:, None] * radial_unit
+    axial_gradient = dz - planar_gradient @ axis
+    jac = np.zeros((len(points) + 1, 8))
+    jac[:-1, :3] = -planar_gradient - np.outer(axial_gradient, axis)
+    axis_gradient = axial_gradient[:, None] * relative - axial[:, None] * planar_gradient
+    if length > 1e-15:
+        axis_gradient -= np.outer(axis_gradient @ axis, axis)
+        jac[-1, 3:6] = axis * distance_tolerance
+    jac[:-1, 3:6] = axis_gradient / scale
+    jac[:-1, 6] = -major * dr
+    jac[:-1, 7] = -minor
+    return jac
+
+
 def _fit_torus(
     points: np.ndarray,
     face_centers: np.ndarray,
@@ -1888,6 +2041,7 @@ def _fit_torus(
                     math.log(diagonal),
                 ],
             ),
+            jac=lambda x: _torus_jacobian(x, sample_points, distance_tolerance),
             loss="soft_l1",
             f_scale=distance_tolerance,
             max_nfev=max_nfev,
@@ -1911,6 +2065,17 @@ def _fit_torus(
     if best is None:
         return None
     _, center, axis, major_radius, minor_radius = best
+    return _validated_torus_fit(
+        points, face_centers, normals, center, axis, major_radius, minor_radius,
+        distance_tolerance, normal_tolerance_degrees,
+    )
+
+
+def _validated_torus_fit(
+    points: np.ndarray, face_centers: np.ndarray, normals: np.ndarray,
+    center: np.ndarray, axis: np.ndarray, major_radius: float, minor_radius: float,
+    distance_tolerance: float, normal_tolerance_degrees: float,
+) -> _AnalyticFit | None:
     if major_radius <= distance_tolerance or minor_radius <= distance_tolerance:
         return None
     errors = _torus_errors(
@@ -2219,6 +2384,50 @@ def _locally_coplanar_components(
     ]
 
 
+def _recovers_dominant_planes(
+    mesh: object, local_components: list[np.ndarray], local: list[PlanarPatch],
+    strict: list[PlanarPatch], tolerance: float,
+) -> bool:
+    """Resolve a patch-count disagreement using coplanar source area."""
+    local_regions = {frozenset(p.face_indices) for p in local}
+    strict_regions = {frozenset(p.face_indices) for p in strict}
+    if not local_regions or not local_regions.issubset(strict_regions):
+        return False
+
+    # Gradual curvature can chain a whole flat wall into a rejected local
+    # component. Many short planar chord strips can also boost the seed-based
+    # count. Credit at most one well-supported wall per split component so
+    # a series of individually flat chords cannot accumulate planar evidence.
+    gained_area = 0.0
+    supported_area = np.zeros(len(local_components))
+    owners = np.empty(len(mesh.faces), dtype=np.int64)
+    for index, component in enumerate(local_components):
+        owners[component] = index
+    for patch in strict:
+        indices = patch.face_indices
+        region = frozenset(indices)
+        if region in local_regions:
+            continue
+        gained_area += patch.area
+        owner = int(owners[indices[0]])
+        if (
+            len(indices) < 8 or patch.area < mesh.area * 0.01
+            or len(indices) >= len(local_components[owner])
+            or not np.all(owners[indices] == owner)
+        ):
+            continue
+        areas = mesh.area_faces[indices]
+        seed = indices[np.argmax(areas)]
+        normal = mesh.face_normals[seed]
+        origin = mesh.vertices[mesh.faces[seed, 0]]
+        distances = (mesh.vertices[mesh.faces[indices]] - origin) @ normal
+        on_plane = np.max(np.abs(distances), axis=1) <= tolerance * 0.001
+        if np.count_nonzero(on_plane) >= 8:
+            area = float(areas[on_plane].sum())
+            supported_area[owner] = max(supported_area[owner], area)
+    return float(supported_area.sum()) > max(gained_area * 0.5, sum(p.area for p in local))
+
+
 def _detect_planar_patches(
     data: MeshData,
     components: list[np.ndarray],
@@ -2232,20 +2441,22 @@ def _detect_planar_patches(
     component_labels = np.full(len(mesh.faces), -1, dtype=np.int64)
     for component_index, face_indices in enumerate(components):
         component_labels[face_indices] = component_index
-    boundary_alignments: list[list[float]] = [[] for _ in components]
-    for first_face, second_face in np.asarray(mesh.face_adjacency, dtype=np.int64):
-        first_label = component_labels[first_face]
-        second_label = component_labels[second_face]
-        if first_label == second_label:
-            continue
-        alignment = float(normals[first_face] @ normals[second_face])
-        if first_label >= 0:
-            boundary_alignments[first_label].append(alignment)
-        if second_label >= 0:
-            boundary_alignments[second_label].append(alignment)
+    adjacent = np.asarray(mesh.face_adjacency, dtype=np.int64)
+    labels = component_labels[adjacent]
+    crosses = labels[:, 0] != labels[:, 1]
+    first, second = adjacent[crosses].T
+    labels = labels[crosses]
+    alignments = (normals[first, None, :] @ normals[second, :, None]).ravel()
+    smooth = alignments >= math.cos(math.radians(continuous_angle_degrees))
+    boundary_labels = labels.ravel()
+    smooth_labels = labels[smooth].ravel()
+    boundary_counts = np.bincount(boundary_labels[boundary_labels >= 0], minlength=len(components))
+    smooth_counts = np.bincount(smooth_labels[smooth_labels >= 0], minlength=len(components))
+    area_faces = np.asarray(mesh.area_faces)
+    mesh_area = float(mesh.area)
     raw: list[tuple[float, np.ndarray, np.ndarray, np.ndarray, float, float]] = []
     for component_index, face_indices in enumerate(components):
-        area = float(np.sum(mesh.area_faces[face_indices]))
+        area = float(np.sum(area_faces[face_indices]))
         if area < minimum_area:
             continue
         # A tessellated cylinder, cone, sphere, torus, or freeform consists of
@@ -2254,29 +2465,20 @@ def _detect_planar_patches(
         # facets together so their combined node set can compete for one best-fit
         # mathematical surface below. Large planes remain reliable seeds even
         # when they meet a tangent blend.
-        alignments = boundary_alignments[component_index]
-        smooth_fraction = (
-            float(
-                np.mean(
-                    np.asarray(alignments)
-                    >= math.cos(math.radians(continuous_angle_degrees))
-                )
-            )
-            if alignments
-            else 0.0
-        )
+        boundary_count = boundary_counts[component_index]
+        smooth_fraction = smooth_counts[component_index] / boundary_count if boundary_count else 0.0
         if (
             smooth_fraction >= 0.4
             and (
-                area < float(mesh.area) * 0.01
+                area < mesh_area * 0.01
                 or (
-                    area < float(mesh.area) * 0.08
+                    area < mesh_area * 0.08
                     and len(face_indices) < 8
                 )
             )
         ):
             continue
-        weights = np.asarray(mesh.area_faces[face_indices], dtype=float)
+        weights = np.asarray(area_faces[face_indices], dtype=float)
         normal = np.average(normals[face_indices], axis=0, weights=weights)
         normal /= max(float(np.linalg.norm(normal)), 1e-12)
         origin = np.average(centers[face_indices], axis=0, weights=weights)
@@ -2488,6 +2690,7 @@ def _fit_seeded_torus(
                 math.log(major_radius),
                 math.log(minor_radius),
             ],
+            jac=lambda x: _torus_jacobian(x, points, distance_tolerance),
             loss="soft_l1",
             f_scale=distance_tolerance,
             max_nfev=100,
@@ -3044,6 +3247,7 @@ def _extract_local_torus_regions(
             )
         ]
         best: tuple[float, _AnalyticFit, np.ndarray] | None = None
+        seen_supports: set[frozenset[int]] = set()
         for raw_seed in seeds:
             seed = int(raw_seed)
             queue = [seed]
@@ -3059,6 +3263,12 @@ def _extract_local_torus_regions(
                     queue.append(candidate)
                     if len(visited) >= 400:
                         break
+            # Within this peel both the sorted fit input and the inlier search
+            # are identical for seeds that reach exactly the same faces.
+            support = frozenset(visited)
+            if support in seen_supports:
+                continue
+            seen_supports.add(support)
             sample = np.asarray(sorted(visited), dtype=np.int64)
             fit = _fit_seeded_torus(
                 data,
@@ -4646,6 +4856,172 @@ def _rebalance_tangent_cylinder_torus_boundaries(
             face_patch_ids[moved_indices] = torus.patch_id
 
 
+def _fit_tangent_cone_fillet(
+    mesh: object, plane: PlanarPatch, rim: np.ndarray, torus: ToroidalPatch,
+    flanks: list[CylindricalPatch | SurfaceOfRevolutionPatch],
+    contact: np.ndarray, tolerance: float,
+    normal_tolerance: float, index: int, datum: CylindricalPatch,
+) -> tuple[ConicalPatch, ToroidalPatch] | None:
+    """Solve a circular fillet tangent to a plane and a straight conical meridian."""
+    limit = tolerance * 0.1
+    # A cylinder at the opposite end of the flank provides the complete axis
+    # line. Its circular intersection with the cone can then be trimmed exactly.
+    if (len(rim) < 6 or datum.max_error > limit
+            or np.linalg.norm(np.cross(datum.axis, plane.normal)) > 1e-10):
+        return None
+    axis = datum.axis
+    origin = datum.origin + axis * ((plane.origin - datum.origin) @ axis)
+    if (torus.center - origin) @ axis < 0:
+        axis = -axis
+    if np.max(np.abs((rim - origin) @ axis)) > limit:
+        return None
+
+    def meridian(points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        relative = points - origin
+        h = relative @ axis
+        return h, np.linalg.norm(relative - h[:, None] * axis, axis=1)
+
+    _, rim_radii = meridian(rim)
+    major = float(rim_radii.mean())
+    if np.max(np.abs(rim_radii - major)) > limit:
+        return None
+    faces = np.concatenate([patch.face_indices for patch in flanks])
+    heights, radii = meridian(mesh.vertices[np.unique(mesh.faces[faces])])
+    if 1 + np.count_nonzero(np.diff(np.sort(heights)) > limit) < 3:
+        return None
+    slope, intercept = np.polyfit(heights, radii, 1)
+    angle = math.atan(abs(slope))
+    if not math.radians(0.5) <= angle <= math.radians(87):
+        return None
+    rms, maximum = _fit_statistics(radii - (slope * heights + intercept))
+    if maximum > limit or any(maximum >= patch.max_error for patch in flanks):
+        return None
+    if np.min(slope * heights + intercept) <= tolerance:
+        return None
+    # In (height, radius) the circle center is (minor, major).
+    # Its signed distance to the cone line must also equal the minor radius.
+    signed_length = math.copysign(math.hypot(1, slope), major - intercept)
+    minor = (major - intercept) / (slope + signed_length)
+    if not tolerance < minor < major:
+        return None
+    contact_h = minor + minor * slope / signed_length
+    contact_r = major - minor / signed_length
+    h, r = meridian(contact)
+    if np.max(np.hypot(h - contact_h, r - contact_r)) > limit:
+        return None
+
+    center = origin + minor * axis
+    torus_rms, torus_max = _fit_statistics(_torus_errors(
+        mesh.vertices[torus.vertex_indices], center, axis, major, minor,
+    ))
+    if torus_max > limit:
+        return None
+    h, r = meridian(mesh.triangles_center[faces])
+    radial = mesh.triangles_center[faces] - origin - h[:, None] * axis
+    cone_normals = (radial / np.maximum(r[:, None], 1e-15) - slope * axis) / math.hypot(1, slope)
+    cone_error = _normal_error_degrees(mesh.face_normals[faces], cone_normals)
+    h, r = meridian(mesh.triangles_center[torus.face_indices])
+    radial = mesh.triangles_center[torus.face_indices] - origin - h[:, None] * axis
+    tube = radial * (1 - major / np.maximum(r[:, None], 1e-15)) + (h - minor)[:, None] * axis
+    tube /= np.maximum(np.linalg.norm(tube, axis=1)[:, None], 1e-15)
+    torus_error = _normal_error_degrees(mesh.face_normals[torus.face_indices], tube)
+    if max(cone_error, torus_error) > normal_tolerance:
+        return None
+    apex_h = -intercept / slope
+    fit = _AnalyticFit("cone", {
+        "axis": axis, "apex": origin + apex_h * axis, "semi_angle": angle,
+        "start": heights.min() - apex_h, "end": heights.max() - apex_h,
+    }, rms, maximum, cone_error, 0.0)
+    cone = _make_analytic_patch(mesh, fit, faces, index)
+    cone.shared_fillet_trim = True
+    return cone, replace(torus, center=center, axis=axis, major_radius=major,
+                         minor_radius=minor, rms_error=torus_rms, max_error=torus_max,
+                         normal_error_degrees=torus_error)
+
+
+def _recover_tangent_cone_fillets(
+    mesh: object, graph: SurfaceGraph, tolerance: float, normal_tolerance: float,
+) -> None:
+    if not graph.toroidal_patches or not graph.cylindrical_patches:
+        return
+    # Only actual shared mesh edges can establish tangency. Proximity matches
+    # used later in B-rep sewing need not describe the same trimmed boundary.
+    borders = {patch.patch_id: {} for patch in graph.toroidal_patches}
+    cylinder_ids = {patch.patch_id for patch in graph.cylindrical_patches}
+    flank_ids = cylinder_ids | {patch.patch_id for patch in graph.revolution_patches}
+    cylinder_neighbors: dict[str, set[str]] = {}
+    owners = graph.face_patch_ids[mesh.face_adjacency]
+    boundary = owners[:, 0] != owners[:, 1]
+    for (a, b), edge in zip(owners[boundary], mesh.face_adjacency_edges[boundary], strict=True):
+        if a in flank_ids and b in cylinder_ids:
+            cylinder_neighbors.setdefault(a, set()).add(b)
+        if b in flank_ids and a in cylinder_ids:
+            cylinder_neighbors.setdefault(b, set()).add(a)
+        if a in borders:
+            borders[a].setdefault(b, []).append(edge)
+        if b in borders:
+            borders[b].setdefault(a, []).append(edge)
+
+    by_id = {patch.patch_id: patch for patch in graph.patches}
+    next_cone = max((int(p.patch_id.split("-")[-1]) for p in graph.conical_patches), default=0) + 1
+    replaced_ids: set[str] = set()
+    for i, torus in enumerate(graph.toroidal_patches):
+        planes, flanks, contact = [], [], []
+        for patch_id, edges in borders[torus.patch_id].items():
+            other = by_id.get(patch_id)
+            if isinstance(other, PlanarPatch):
+                planes.append((other, edges))
+            elif isinstance(other, (CylindricalPatch, SurfaceOfRevolutionPatch)):
+                flanks.append(other)
+                contact.append(mesh.vertices[np.unique(edges)])
+        if not planes or not flanks or any(c.patch_id in replaced_ids for c in flanks):
+            continue
+        # A short toroidal sector can fit its nodes with a tilted axis. Use the
+        # opposite cylinder to select the plane for the joint constrained fit.
+        common = set.intersection(*(cylinder_neighbors.get(p.patch_id, set()) for p in flanks))
+        pairs = [
+            (plane, edges, by_id[k])
+            for plane, edges in planes
+            for k in common - replaced_ids
+            if np.linalg.norm(np.cross(by_id[k].axis, plane.normal)) <= 1e-10
+        ]
+        if len(pairs) > 1:
+            pairs = [
+                pair for pair in pairs
+                if abs(pair[0].normal @ torus.axis) > math.cos(math.radians(0.5))
+            ]
+        if len(pairs) != 1:
+            continue
+        plane, edges, datum = pairs[0]
+        rim = mesh.vertices[np.unique(edges)]
+        proposal = _fit_tangent_cone_fillet(
+            mesh, plane, rim, torus, flanks, np.vstack(contact),
+            tolerance, normal_tolerance, next_cone, datum,
+        )
+        if proposal is None:
+            continue
+        cone, refined = proposal
+        # A complete revolved flank has two end rims. The original cylindrical
+        # strip case describes an angular sector with one perimeter.
+        if any(isinstance(flank, SurfaceOfRevolutionPatch) for flank in flanks):
+            if len(flanks) != 1 or len(cone.boundary_loops) != 2:
+                continue
+        elif len(cone.boundary_loops) != 1:
+            continue
+        graph.toroidal_patches[i] = refined
+        graph.conical_patches.append(cone)
+        graph.face_patch_ids[cone.face_indices] = cone.patch_id
+        replaced_ids.update(c.patch_id for c in flanks)
+        next_cone += 1
+    if replaced_ids:
+        graph.revolution_patches = [
+            p for p in graph.revolution_patches if p.patch_id not in replaced_ids
+        ]
+        graph.cylindrical_patches = [
+            p for p in graph.cylindrical_patches if p.patch_id not in replaced_ids
+        ]
+
+
 def _build_adjacency(
     mesh: object,
     face_patch_ids: np.ndarray,
@@ -4737,6 +5113,18 @@ def _build_adjacency(
     return result
 
 
+class _GraphMeshView:
+    """Retain mesh properties for one read-only recognition pass."""
+
+    def __init__(self, mesh: object):
+        self._mesh = mesh
+
+    def __getattr__(self, name: str):
+        value = getattr(self._mesh, name)
+        setattr(self, name, value)
+        return value
+
+
 def detect_surface_graph(
     data: MeshData,
     *,
@@ -4766,7 +5154,7 @@ def detect_surface_graph(
     )
     cache = getattr(data, "section_cache", None)
     cache_key = (
-        "surface-graph-v60:"
+        "surface-graph-v62:"
         f"{tolerance:.12g}:"
         f"{normal_tolerance_degrees:.8g}:"
         f"{smooth_angle_degrees:.8g}:"
@@ -4775,6 +5163,9 @@ def detect_surface_graph(
     )
     if isinstance(cache, dict) and cache_key in cache:
         return cache[cache_key]
+    mesh = _GraphMeshView(mesh)
+    data = copy(data)
+    data.mesh = mesh
     minimum_area = max(
         float(mesh.area) * minimum_area_ratio,
         data.diagonal**2 * 1e-7,
@@ -4805,11 +5196,13 @@ def detect_surface_graph(
             minimum_area,
             smooth_angle_degrees,
         )
-        bounded_strict_gain = (
-            len(local_planes) < len(strict_planes)
-            <= max(len(local_planes) * 2, len(local_planes) + 2)
-        )
-        if bounded_strict_gain:
+        count_limit = max(len(local_planes) * 2, len(local_planes) + 2)
+        bounded_strict_gain = len(local_planes) < len(strict_planes) <= count_limit
+        if bounded_strict_gain or (
+            len(strict_planes) > count_limit and _recovers_dominant_planes(
+                mesh, local_components, local_planes, strict_planes, tolerance,
+            )
+        ):
             coplanar_components, planar_patches = strict_components, strict_planes
         else:
             coplanar_components, planar_patches = local_components, local_planes
@@ -4895,6 +5288,24 @@ def detect_surface_graph(
             )
             recognized[fit.kind].append(patch)
         face_patch_ids[face_indices] = patch.patch_id
+
+    # A tangent cone and toroidal round can be one smooth component. Its
+    # original circular rims and tessellation rows survive until local peeling.
+    unresolved = []
+    for patch in freeform_patches:
+        pieces = _blended_cone_regions(
+            data, patch.face_indices, patch.boundary_loops, tolerance,
+            normal_tolerance_degrees, minimum_area,
+        )
+        if not pieces:
+            unresolved.append(patch)
+            continue
+        for fit, region in pieces:
+            counters[fit.kind] += 1
+            primitive = _make_analytic_patch(mesh, fit, region, counters[fit.kind])
+            recognized[fit.kind].append(primitive)
+            face_patch_ids[region] = primitive.patch_id
+    freeform_patches = unresolved
 
     base_cylinders = [
         patch
@@ -6324,6 +6735,7 @@ def detect_surface_graph(
         freeform_patches=freeform_patches,
         face_patch_ids=face_patch_ids,
     )
+    _recover_tangent_cone_fillets(mesh, graph, tolerance, normal_tolerance_degrees)
     graph.adjacency = _build_adjacency(
         mesh,
         face_patch_ids,

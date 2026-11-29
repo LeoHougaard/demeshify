@@ -718,15 +718,13 @@ def _section_polygon(
     data: MeshData, axis: Axis, location: float,
 ) -> Polygon | MultiPolygon | None:
     """Measure section persistence before fitting any editable curves."""
-    normal, _, _, index = AXES[axis]
-    origin = np.zeros(3)
-    origin[index] = location
-    section = data.mesh.section(plane_origin=origin, plane_normal=normal)
-    if section is None:
-        return None
+    cache_key = (f"polygon:{axis.value}", float(location))
+    if cache_key in data.section_cache:
+        return data.section_cache[cache_key]
+    rings = _section_rings(data, axis, location)
     tolerance = _section_profile_tolerance(data, axis)
     result = Polygon()
-    for discrete in section.discrete:
+    for discrete in rings:
         if len(discrete) < 4:
             continue
         ring = Polygon(_project(np.asarray(discrete), axis))
@@ -736,7 +734,20 @@ def _section_polygon(
             ring = max(ring.geoms, key=lambda item: item.area)
         if not ring.is_empty and ring.area > tolerance**2:
             result = result.symmetric_difference(ring)
-    return result if not result.is_empty else None
+    polygon = result if not result.is_empty else None
+    data.section_cache[cache_key] = polygon
+    return polygon
+
+
+def _section_rings(data: MeshData, axis: Axis, location: float):
+    cache_key = (f"rings:{axis.value}", float(location))
+    if cache_key not in data.section_cache:
+        normal, _, _, index = AXES[axis]
+        origin = np.zeros(3)
+        origin[index] = location
+        section = data.mesh.section(plane_origin=origin, plane_normal=normal)
+        data.section_cache[cache_key] = section.discrete if section is not None else []
+    return data.section_cache[cache_key]
 
 
 def section_shape(
@@ -748,16 +759,9 @@ def section_shape(
         cached = data.section_cache[cache_key]
         return cached if isinstance(cached, SectionShape) else None
 
-    normal, _, _, index = AXES[axis]
-    origin = np.zeros(3)
-    origin[index] = location
-    section = data.mesh.section(plane_origin=origin, plane_normal=normal)
-    if section is None:
-        data.section_cache[cache_key] = None
-        return None
     tolerance = _section_profile_tolerance(data, axis) * tolerance_scale
     rings: list[tuple[Profile, Polygon]] = []
-    for discrete in section.discrete:
+    for discrete in _section_rings(data, axis, location):
         projected = _project(np.asarray(discrete), axis)
         fitted = _profile_from_ring(projected, tolerance)
         if fitted is not None:
@@ -840,11 +844,19 @@ def generate_prismatic_candidates(
             continue
         positions = [start + depth * fraction for fraction in (0.2, 0.5, 0.8)]
         if minimum_consistency > 0:
-            polygons = [_section_polygon(data, axis, position) for position in positions]
-            if any(polygon is None for polygon in polygons):
+            low = _section_polygon(data, axis, positions[0])
+            if low is None:
                 continue
-            similarity = min(_polygon_similarity(polygons[0], polygons[1]),
-                             _polygon_similarity(polygons[1], polygons[2]))
+            center = _section_polygon(data, axis, positions[1])
+            if center is None:
+                continue
+            similarity = _polygon_similarity(low, center)
+            if similarity < minimum_consistency:
+                continue
+            high = _section_polygon(data, axis, positions[2])
+            if high is None:
+                continue
+            similarity = min(similarity, _polygon_similarity(center, high))
             if similarity < minimum_consistency:
                 continue
             middle = section_shape(data, axis, positions[1])
@@ -1019,6 +1031,7 @@ def generate_layered_candidates(
             continue
         if minimum_consistency > 0 or maximum_operations is not None:
             measured = []
+            region_count = 0
             for start, end in zip(levels, levels[1:], strict=False):
                 if end - start <= max(data.diagonal * 1e-5, 0.001):
                     continue
@@ -1033,13 +1046,15 @@ def generate_layered_candidates(
                     measured[-1] = (measured[-1][0], end, measured[-1][2])
                 else:
                     measured.append((start, end, polygon))
-            operations = sum(len(polygon.geoms) if isinstance(polygon, MultiPolygon) else 1
-                             for _, _, polygon in measured) - 1
+                    region_count += len(polygon.geoms) if isinstance(polygon, MultiPolygon) else 1
+                    # Later slices can extend the last group but cannot remove it.
+                    if maximum_operations is not None and region_count - 1 > maximum_operations:
+                        break
             measured_volume = sum(polygon.area * (end - start)
                                   for start, end, polygon in measured)
             if (
                 len(measured) < 2
-                or (maximum_operations is not None and operations > maximum_operations)
+                or (maximum_operations is not None and region_count - 1 > maximum_operations)
                 or (target_volume is not None and abs(measured_volume - target_volume)
                     / max(target_volume, 1e-9) > 1 - minimum_consistency)
             ):

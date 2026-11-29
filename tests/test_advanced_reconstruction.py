@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import cadquery as cq
 import numpy as np
@@ -144,20 +145,22 @@ def test_change_weighted_layers_reuse_probe_sections(tmp_path: Path) -> None:
     )
     data = load_mesh(stl_path, stl_path.name, "mm")
 
-    candidates = generate_change_weighted_layer_candidates(
-        data,
-        "weighted_probe_sphere",
-        Axis.X,
-        sample_count=12,
-        layer_budget=6,
-    )
+    sample_count = 12
+    with patch.object(data.mesh, "section", wraps=data.mesh.section) as slice_mesh:
+        candidates = generate_change_weighted_layer_candidates(
+            data,
+            "weighted_probe_sphere",
+            Axis.X,
+            sample_count=sample_count,
+            layer_budget=6,
+        )
 
     assert candidates
     assert all(
         candidate.representation == "sampled_approximation"
         for candidate in candidates
     )
-    assert len(data.section_cache) == 12
+    assert slice_mesh.call_count == sample_count
 
 
 def test_curve_axis_ranking_is_driven_by_shallow_arc_geometry(
