@@ -26,6 +26,7 @@ from OCP.BRepBuilderAPI import (
     BRepBuilderAPI_Sewing,
 )
 from OCP.BRepCheck import BRepCheck_Analyzer
+from OCP.BRepClass3d import BRepClass3d_SolidClassifier
 from OCP.BRepFeat import BRepFeat_SplitShape
 from OCP.BRepFill import BRepFill, BRepFill_Filling
 from OCP.BRepLib import BRepLib
@@ -83,7 +84,7 @@ from OCP.TColgp import (
     TColgp_HArray1OfPnt,
 )
 from OCP.TColStd import TColStd_HArray1OfReal
-from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_SHELL, TopAbs_SOLID, TopAbs_WIRE
+from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_IN, TopAbs_SHELL, TopAbs_SOLID, TopAbs_WIRE
 from OCP.TopExp import TopExp, TopExp_Explorer
 from OCP.TopLoc import TopLoc_Location
 from OCP.TopoDS import (
@@ -199,7 +200,6 @@ def _valid_face_with_minimum_area(face: TopoDS_Face, minimum_area: float) -> boo
         area = float(wrapped.Area())
         return bool(
             BRepCheck_Analyzer(face).IsValid()
-            and wrapped.isValid()
             and math.isfinite(area)
             and area > minimum_area
         )
@@ -4893,7 +4893,15 @@ def _nest_closed_solids(solids: list[cq.Solid], tolerance: float) -> cq.Shape:
         # their actual surfaces as well, rather than a face's mass centroid.
         vertices, _ = solids[child].tessellate(max(tolerance, 1e-7))
         points.extend(vertex.toTuple() for vertex in vertices)
-        return bool(points) and all(solids[parent].isInside(point, tolerance) for point in points)
+        if not points:
+            return False
+        # Reuse the classifier that CadQuery's isInside builds for each point.
+        classifier = BRepClass3d_SolidClassifier(solids[parent].wrapped)
+        for point in points:
+            classifier.Perform(gp_Pnt(*point), tolerance)
+            if classifier.State() != TopAbs_IN and not classifier.IsOnAFace():
+                return False
+        return True
 
     parents = containment_parents(
         np.asarray(bounds), [abs(solid.Volume()) for solid in solids], contains,
