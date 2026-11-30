@@ -1,3 +1,4 @@
+import hashlib
 from pathlib import Path
 
 import cadquery as cq
@@ -31,9 +32,59 @@ def triangulation_arrays(
     return points.reshape(-1, 3), triangles.reshape(-1, 3)
 
 
+# One parsed STEP that its reader has only inspected (validity, topology
+# counts), offered once to the next reader of the same bytes. Parsing dense
+# faceted STEP files takes seconds and is deterministic, so this is the shape
+# a second parse would return.
+_INSPECTED_STEP: tuple[str, bytes, cq.Shape, bool | None] | None = None
+# The handed-over shape and its already computed ``isValid()`` result.
+_HANDED_OVER_VALIDITY: tuple[cq.Shape, bool] | None = None
+
+
+def _step_identity(path: Path) -> tuple[str, bytes]:
+    resolved = Path(path).resolve()
+    return str(resolved), hashlib.sha256(resolved.read_bytes()).digest()
+
+
+def offer_inspected_step(path: Path, shape: cq.Shape, *, valid: bool | None = None) -> None:
+    """Let the next ``load_step_shape(path)`` reuse an unmodified parse once.
+
+    Only pass a shape returned by ``load_step_shape(path)`` that has been read
+    but not meshed, edited or used as a modelling argument since. ``valid`` is
+    its ``isValid()`` result, if already computed, for ``shape_is_valid``.
+    """
+
+    global _INSPECTED_STEP
+    try:
+        _INSPECTED_STEP = (*_step_identity(path), shape, valid)
+    except OSError:
+        _INSPECTED_STEP = None
+
+
+def shape_is_valid(shape: cq.Shape) -> bool:
+    """``shape.isValid()``; the first check of a handed-over parse reuses its result."""
+
+    global _HANDED_OVER_VALIDITY
+    known, _HANDED_OVER_VALIDITY = _HANDED_OVER_VALIDITY, None
+    if known is not None and known[0] is shape:
+        return known[1]
+    return shape.isValid()
+
+
 def load_step_shape(path: Path) -> cq.Shape:
     """Read every transfer root without discarding or merging its geometry."""
 
+    global _INSPECTED_STEP, _HANDED_OVER_VALIDITY
+    offered, _INSPECTED_STEP = _INSPECTED_STEP, None
+    _HANDED_OVER_VALIDITY = None
+    if offered is not None:
+        try:
+            if _step_identity(path) == offered[:2]:
+                if offered[3] is not None:
+                    _HANDED_OVER_VALIDITY = (offered[2], offered[3])
+                return offered[2]
+        except OSError:
+            pass
     roots = cq.importers.importStep(str(path)).vals()
     if not roots:
         raise ValueError("The STEP contains no transferred geometry")

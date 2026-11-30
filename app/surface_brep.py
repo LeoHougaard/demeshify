@@ -43,7 +43,8 @@ from OCP.Geom import (
     Geom_SurfaceOfRevolution,
     Geom_ToroidalSurface,
 )
-from OCP.GeomAbs import GeomAbs_C0, GeomAbs_C2
+from OCP.GeomAbs import GeomAbs_BezierCurve, GeomAbs_BSplineCurve, GeomAbs_C0, GeomAbs_C2
+from OCP.GeomAdaptor import GeomAdaptor_Curve
 from OCP.GeomAPI import (
     GeomAPI_Interpolate,
     GeomAPI_IntSS,
@@ -104,11 +105,14 @@ from shapely.geometry import LineString
 
 from .mesh import MeshData, closed_shell_topology, containment_parents, shell_depths
 from .scoring import _local_samples, _point_mesh_distances, _step_mesh
-from .step import load_step_shape, unowned_geometry_counts
+from .step import load_step_shape, offer_inspected_step, unowned_geometry_counts
 from .step_preview import DegeneratePreviewTriangle, export_stl_preview
 from .surface_graph import (
+    FRAGMENTED_SURFACE_COUNT,
+    FRAGMENTED_TRIANGLES_PER_SURFACE,
     ConicalPatch,
     CylindricalPatch,
+    DenseFacetingAbort,
     FreeformPatch,
     LinearExtrusionPatch,
     PlanarPatch,
@@ -198,6 +202,8 @@ def _valid_face_with_minimum_area(face: TopoDS_Face, minimum_area: float) -> boo
     try:
         wrapped = cq.Face(face)
         area = float(wrapped.Area())
+        # CadQuery's ``Shape.isValid`` is exactly ``BRepCheck_Analyzer(shape)
+        # .IsValid()``. One analysis gives the same answer at half the cost.
         return bool(
             BRepCheck_Analyzer(face).IsValid()
             and math.isfinite(area)
@@ -260,6 +266,27 @@ def _surface_model(patch: SurfacePatch, mesh: object) -> _SurfaceModel | None:
         )
         return _SurfaceModel(patch, Geom_ToroidalSurface(torus), torus)
     return None
+
+
+
+# Intersections of fitted freeform-like supports (for example two tori fitted to
+# an organic surface) can come back as B-splines with tens of thousands of
+# poles. Projecting onto them is quadratic in OCCT and took hours; no usable
+# trim between two analytic supports is that complex, so other trim
+# strategies are used instead.
+_MAXIMUM_INTERSECTION_POLES = 10_000
+
+
+def _usable_intersection_curve(curve: object) -> bool:
+    try:
+        adaptor = GeomAdaptor_Curve(curve)
+        if adaptor.GetType() == GeomAbs_BSplineCurve:
+            return adaptor.NbPoles() <= _MAXIMUM_INTERSECTION_POLES
+        if adaptor.GetType() == GeomAbs_BezierCurve:
+            return adaptor.NbPoles() <= _MAXIMUM_INTERSECTION_POLES
+    except Exception:
+        return False
+    return True
 
 
 def _project_parameters(points: np.ndarray, curve: object) -> tuple[float, np.ndarray]:
@@ -444,6 +471,8 @@ def _intersection_edge(
     best: tuple[float, object, np.ndarray] | None = None
     for index in range(1, intersection.NbLines() + 1):
         curve = intersection.Line(index)
+        if not _usable_intersection_curve(curve):
+            continue
         error, parameters = _project_parameters(points, curve)
         if len(parameters) == 0:
             continue
@@ -563,6 +592,8 @@ def _wrapped_intersection_trim_chain(
     best: tuple[float, object, np.ndarray] | None = None
     for index in range(1, intersection.NbLines() + 1):
         curve = intersection.Line(index)
+        if not _usable_intersection_curve(curve):
+            continue
         error, parameters = _project_parameters(points, curve)
         if len(parameters) == 0 or not math.isfinite(error):
             continue
@@ -4782,6 +4813,7 @@ def _closed_component_brep(
     data: MeshData,
     progress_callback: Callable[[str], None] | None,
     trimming_tolerance_scale: float = 1.0,
+    facet_budget: int | None = None,
 ) -> SurfaceBRepResult | None:
     components = trimesh.graph.connected_components(
         data.mesh.face_adjacency, nodes=np.arange(len(data.mesh.faces)), min_len=1
@@ -4826,8 +4858,12 @@ def _closed_component_brep(
         local = replace(
             data, mesh=mesh, section_cache={}, shell_face_indices=None, shell_parents=None,
         )
+        remaining = None
+        if facet_budget is not None:
+            # One budget for the whole model, shared across its bodies.
+            remaining = facet_budget - sum(result.faceted_face_count for result in results)
         result = _build_surface_brep_single(
-            local, progress_callback, trimming_tolerance_scale,
+            local, progress_callback, trimming_tolerance_scale, remaining,
         )
         prefix = f"body-{index + 1}:"
         for patch in result.graph.patches:
@@ -4978,12 +5014,24 @@ def build_surface_brep(
     progress_callback: Callable[[str], None] | None = None,
     *,
     trimming_tolerance_scale: float = 1.0,
+    facet_budget: int | None = None,
 ) -> SurfaceBRepResult:
+    """Build the fitted B-rep.
+
+    ``facet_budget`` limits how many source triangles may be retained as
+    individual B-rep facets. Exceeding it raises ``DenseFacetingAbort`` before
+    the expensive facet construction, sewing and healing of that region.
+    """
+
     result = None
     if isinstance(data, MeshData) and data.mesh.body_count > 1 and data.mesh.is_watertight:
-        result = _closed_component_brep(data, progress_callback, trimming_tolerance_scale)
+        result = _closed_component_brep(
+            data, progress_callback, trimming_tolerance_scale, facet_budget,
+        )
     if result is None:
-        result = _build_surface_brep_single(data, progress_callback, trimming_tolerance_scale)
+        result = _build_surface_brep_single(
+            data, progress_callback, trimming_tolerance_scale, facet_budget,
+        )
     if (
         result.closed
         and getattr(getattr(data, "report", None), "cavity_shell_count", 0)
@@ -5002,8 +5050,24 @@ def _build_surface_brep_single(
     data: MeshData,
     progress_callback: Callable[[str], None] | None = None,
     trimming_tolerance_scale: float = 1.0,
+    facet_budget: int | None = None,
 ) -> SurfaceBRepResult:
-    graph = detect_surface_graph(data)
+    graph = (
+        detect_surface_graph(data, abort_fragmented=True)
+        if facet_budget is not None else detect_surface_graph(data)
+    )
+    if (
+        facet_budget is not None
+        and len(graph.patches) > FRAGMENTED_SURFACE_COUNT
+        and len(data.mesh.faces) < len(graph.patches) * FRAGMENTED_TRIANGLES_PER_SURFACE
+    ):
+        # Noise or sampling defeated recognition: thousands of surfaces of a
+        # few triangles each cannot be trimmed and sewn into a fitted solid,
+        # and trimming their adjacency alone takes far beyond the deadline.
+        raise DenseFacetingAbort(
+            f"recognition split the model into {len(graph.patches):,} surfaces of "
+            f"{len(data.mesh.faces) / len(graph.patches):.1f} triangles on average"
+        )
     if progress_callback is not None:
         progress_callback(
             f"surface_detection_done surfaces={len(graph.patches)} "
@@ -5097,8 +5161,16 @@ def _build_surface_brep_single(
                 f"surface_face_unfitted patch={patch.patch_id} kind={patch.kind}" + details
             )
 
+    def check_facet_budget(additional: int) -> None:
+        if facet_budget is not None and faceted_face_count + additional > facet_budget:
+            raise DenseFacetingAbort(
+                f"retaining {faceted_face_count + additional:,} source triangles as facets "
+                f"exceeds the {facet_budget:,}-facet budget"
+            )
+
     def add_faceted_or_mark(patch: SurfacePatch) -> bool:
         nonlocal faceted_face_count, faceted_patch_count
+        check_facet_budget(len(patch.face_indices))
         try:
             faceted = _faceted_residual_faces(
                 patch,
@@ -5287,6 +5359,7 @@ def _build_surface_brep_single(
                                 f"faces={len(planar_faces)}"
                             )
                         continue
+                    check_facet_budget(len(planar_faces))
                     faces.extend(planar_faces)
                     # Retaining source triangles is still a fallback, even
                     # when every triangle lies on a recognized plane. Keep
@@ -5803,6 +5876,7 @@ def export_surface_brep(
         opt={"write_pcurves": not result.source_mesh_fallback},
     )
     roundtrip = None
+    inspected = False
     if result.closed and verify_roundtrip:
         try:
             roundtrip = load_step_shape(step_path)
@@ -5812,6 +5886,8 @@ def export_surface_brep(
                 and len(roundtrip.Solids()) == result.solid_count
                 and not unowned_geometry_counts(roundtrip)
             )
+            # Only read so far; the delivered STEP is unchanged if it passed.
+            inspected = exchange_valid
         except Exception:
             exchange_valid = False
         if not exchange_valid and roundtrip is not None and result.solid_count == 1:
@@ -5865,6 +5941,9 @@ def export_surface_brep(
             parallel=False,
         ):
             raise ValueError("Could not write reconstructed STL preview")
+    if inspected:
+        # Verification reads this STEP next; skip parsing the same bytes again.
+        offer_inspected_step(step_path, roundtrip, valid=True)
     (directory / "surface_graph.json").write_text(
         json.dumps(
             surface_graph_json(

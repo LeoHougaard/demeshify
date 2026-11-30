@@ -2,6 +2,42 @@
 
 ## Unreleased
 
+- Made very large and dense inputs finish in minutes instead of running into
+  the one-hour analytic deadline. See
+  [dense-model-performance](docs/dense-model-performance-2026-11-29.md).
+  - Above 30,000 triangles, the full-resolution build stops before keeping more
+    than 30,000 source triangles as individual B-rep facets, and detection
+    stops as soon as recognition fragments into thousands of tiny surfaces.
+    OCCT sewing and healing of such shells was superlinear and rarely finished.
+  - The model is then proposed from simplified working meshes (15,000 and then
+    60,000 triangles). The new quadric-placed vertex clustering keeps planar
+    faces flat and sharp edges sharp; edge-collapse decimation is the second
+    choice. A proposal is accepted only as a complete fitted solid that passes
+    the unchanged gates against the full-resolution input. Otherwise the
+    verified simplified faceted recovery runs immediately.
+  - Per-region neighbour lists, smooth components and patch-adjacency matching
+    no longer rescan the whole mesh or every patch pair; their results are
+    identical. Intersection curves above 10,000 poles are no longer used as
+    trims, because projecting onto them stalled for hours.
+  - Inputs with 30,000 triangles or fewer, and the browser build, never use
+    the facet budget or working meshes. On the 30-case regression corpus every
+    STEP, preview, surface graph and report is still byte-identical.
+- Made conversions faster without changing any output. On a 30-case CadQuery
+  corpus, API conversions went from 348.6 to about 136 seconds in total, with
+  byte-identical STEP files, preview STLs, surface graphs and reports. Small
+  parts went from about 6.5 seconds to 0.2–1 second.
+  - The API server keeps one pre-imported geometry worker ready on Linux and
+    macOS (`STL_TO_STEP_WARM_WORKER=0` disables it). On Linux the isolated
+    analytic worker is forked from that warm process instead of starting a new
+    interpreter, but only while the process is single-threaded and has written
+    no STEP file, because OCCT numbers STEP products per process
+    (`STL_TO_STEP_FORK_WORKER=0` disables it). Workers skip native module
+    teardown on exit.
+  - Cavity detection keeps trimesh's ray-parity `contains` test unchanged and
+    culls candidate triangles in projection along the shared ray direction.
+  - Closed-shell nesting builds one solid classifier per parent, face checks
+    run BRepCheck once instead of twice, and verification reuses the export
+    round trip's parse and validity of an unchanged STEP file.
 - Made dense STEP verification probes spatially deterministic and independent of
   STL vertex/face ordering, so capped local sampling cannot skip entire localized
   bosses or bores merely because of index ordering.
