@@ -34,6 +34,7 @@ from OCP.BRepOffsetAPI import BRepOffsetAPI_ThruSections
 from OCP.BRepTools import BRepTools, BRepTools_ReShape, BRepTools_WireExplorer
 from OCP.GCE2d import GCE2d_MakeSegment
 from OCP.Geom import (
+    Geom_Circle,
     Geom_ConicalSurface,
     Geom_CylindricalSurface,
     Geom_Plane,
@@ -43,7 +44,8 @@ from OCP.Geom import (
     Geom_SurfaceOfRevolution,
     Geom_ToroidalSurface,
 )
-from OCP.GeomAbs import GeomAbs_C0, GeomAbs_C2
+from OCP.GeomAbs import GeomAbs_BezierCurve, GeomAbs_BSplineCurve, GeomAbs_C0, GeomAbs_C2
+from OCP.GeomAdaptor import GeomAdaptor_Curve
 from OCP.GeomAPI import (
     GeomAPI_Interpolate,
     GeomAPI_IntSS,
@@ -104,11 +106,14 @@ from shapely.geometry import LineString
 
 from .mesh import MeshData, closed_shell_topology, containment_parents, shell_depths
 from .scoring import _local_samples, _point_mesh_distances, _step_mesh
-from .step import load_step_shape, unowned_geometry_counts
+from .step import load_step_shape, offer_inspected_step, unowned_geometry_counts
 from .step_preview import DegeneratePreviewTriangle, export_stl_preview
 from .surface_graph import (
+    FRAGMENTED_SURFACE_COUNT,
+    FRAGMENTED_TRIANGLES_PER_SURFACE,
     ConicalPatch,
     CylindricalPatch,
+    DenseFacetingAbort,
     FreeformPatch,
     LinearExtrusionPatch,
     PlanarPatch,
@@ -198,6 +203,8 @@ def _valid_face_with_minimum_area(face: TopoDS_Face, minimum_area: float) -> boo
     try:
         wrapped = cq.Face(face)
         area = float(wrapped.Area())
+        # CadQuery's ``Shape.isValid`` is exactly ``BRepCheck_Analyzer(shape)
+        # .IsValid()``. One analysis gives the same answer at half the cost.
         return bool(
             BRepCheck_Analyzer(face).IsValid()
             and math.isfinite(area)
@@ -242,10 +249,20 @@ def _surface_model(patch: SurfacePatch, mesh: object) -> _SurfaceModel | None:
         cone = gp_Cone(position, patch.semi_angle, 0.0)
         return _SurfaceModel(patch, Geom_ConicalSurface(cone), cone)
     if isinstance(patch, SphericalPatch):
-        sphere = gp_Sphere(
-            gp_Ax3(_point(patch.center), gp_Dir(0, 0, 1), gp_Dir(1, 0, 0)),
-            patch.radius,
-        )
+        position = gp_Ax3(_point(patch.center), gp_Dir(0, 0, 1), gp_Dir(1, 0, 0))
+        vertex_indices = np.unique(mesh.faces[patch.face_indices])
+        directions = np.asarray(mesh.vertices[vertex_indices], dtype=float) - patch.center
+        directions /= np.maximum(np.linalg.norm(directions, axis=1)[:, None], 1e-15)
+        middle = np.mean(directions, axis=0)
+        if np.linalg.norm(middle) > 1e-9:
+            middle /= np.linalg.norm(middle)
+            if float(np.min(directions @ middle)) > math.cos(math.radians(75.0)):
+                # A blend corner or small cap: centre it on the equator at u=pi,
+                # opposite the u=0 seam and far from both poles, instead of
+                # letting a world-axis pole land on one of its corners.
+                pole, _ = _plane_basis(middle)
+                position = gp_Ax3(_point(patch.center), _direction(pole), _direction(-middle))
+        sphere = gp_Sphere(position, patch.radius)
         return _SurfaceModel(patch, Geom_SphericalSurface(sphere), sphere)
     if isinstance(patch, ToroidalPatch):
         x_direction, _ = _plane_basis(patch.axis)
@@ -260,6 +277,27 @@ def _surface_model(patch: SurfacePatch, mesh: object) -> _SurfaceModel | None:
         )
         return _SurfaceModel(patch, Geom_ToroidalSurface(torus), torus)
     return None
+
+
+
+# Intersections of fitted freeform-like supports (for example two tori fitted to
+# an organic surface) can come back as B-splines with tens of thousands of
+# poles. Projecting onto them is quadratic in OCCT and took hours; no usable
+# trim between two analytic supports is that complex, so other trim
+# strategies are used instead.
+_MAXIMUM_INTERSECTION_POLES = 10_000
+
+
+def _usable_intersection_curve(curve: object) -> bool:
+    try:
+        adaptor = GeomAdaptor_Curve(curve)
+        if adaptor.GetType() == GeomAbs_BSplineCurve:
+            return adaptor.NbPoles() <= _MAXIMUM_INTERSECTION_POLES
+        if adaptor.GetType() == GeomAbs_BezierCurve:
+            return adaptor.NbPoles() <= _MAXIMUM_INTERSECTION_POLES
+    except Exception:
+        return False
+    return True
 
 
 def _project_parameters(points: np.ndarray, curve: object) -> tuple[float, np.ndarray]:
@@ -353,11 +391,70 @@ def _refine_corner(
         except Exception:
             pass
 
+    exact = _tangent_sphere_corner(incident, origin, tolerance)
+    if exact is not None:
+        # Mutually tangent supports leave the least-squares residual almost
+        # flat, so the anchor keeps the corner at a mesh node. The exact
+        # corner lies on every support; only a fitting tolerance is needed.
+        return exact, tolerance * 5
     deviations = [float(np.linalg.norm(point - candidate)) for candidate in source_points]
     deviations.extend(abs(_surface_residual(model, point)) for model in incident)
     vertex_tolerance = max(tolerance * 5, max(deviations, default=0.0) * 1.25)
     vertex_tolerance = min(vertex_tolerance, tolerance * 10)
     return point, vertex_tolerance
+
+
+def _tangent_sphere_corner(
+    incident: list[_SurfaceModel], origin: np.ndarray, tolerance: float,
+) -> np.ndarray | None:
+    """The exact corner of a sphere blend and its tangent cylinders or planes.
+
+    Each tangent fillet cylinder meets the sphere along the great circle in the
+    plane through the centre normal to its axis; a tangent plane touches it at
+    one point. Two such constraints fix the corner exactly. The candidate is
+    only used when every incident support passes through it within tolerance
+    and it lies near the source corner.
+    """
+
+    spheres = [model for model in incident if isinstance(model.elementary, gp_Sphere)]
+    if len(spheres) != 1:
+        return None
+    sphere = spheres[0].elementary
+    center = np.asarray(sphere.Location().Coord(), dtype=float)
+    radius = float(sphere.Radius())
+    planes: list[np.ndarray] = []
+    points: list[np.ndarray] = []
+    for model in incident:
+        surface = model.elementary
+        if isinstance(surface, gp_Cylinder):
+            axis = np.asarray(surface.Axis().Direction().Coord(), dtype=float)
+            location = np.asarray(surface.Axis().Location().Coord(), dtype=float)
+            offset = center - location
+            if (abs(float(surface.Radius()) - radius) <= tolerance
+                    and np.linalg.norm(offset - (offset @ axis) * axis) <= tolerance):
+                planes.append(axis)
+        elif isinstance(surface, gp_Pln):
+            normal = np.asarray(surface.Axis().Direction().Coord(), dtype=float)
+            location = np.asarray(surface.Location().Coord(), dtype=float)
+            distance = float((center - location) @ normal)
+            if abs(abs(distance) - radius) <= tolerance:
+                points.append(center - distance * normal)
+    candidates: list[np.ndarray] = list(points)
+    for index, first in enumerate(planes):
+        for second in planes[index + 1:]:
+            direction = np.cross(first, second)
+            length = float(np.linalg.norm(direction))
+            if length > 1e-6:
+                direction /= length
+                candidates.extend((center + radius * direction, center - radius * direction))
+    if not candidates:
+        return None
+    best = min(candidates, key=lambda candidate: float(np.linalg.norm(candidate - origin)))
+    if float(np.linalg.norm(best - origin)) > max(tolerance * 20, radius * 0.5):
+        return None
+    if any(abs(_surface_residual(model, best)) > tolerance for model in incident):
+        return None
+    return np.asarray(best, dtype=float)
 
 
 def _canonical_vertices(
@@ -426,6 +523,38 @@ def _canonical_vertices(
     return mapping, vertices
 
 
+
+def _tangent_trim_curves(
+    first: _SurfaceModel, second: _SurfaceModel, tolerance: float,
+) -> list[object]:
+    """Exact shared curves of tangent analytic supports that intersection misses.
+
+    A fillet cylinder meets the corner sphere of the same radius tangentially
+    along a circle around the sphere's centre, in the plane normal to the
+    cylinder axis. Surface intersection of tangent supports is ill-conditioned
+    and returns nothing usable, which left those trims as approximate splines.
+    """
+
+    supports = [getattr(first, "elementary", None), getattr(second, "elementary", None)]
+    spheres = [support for support in supports if isinstance(support, gp_Sphere)]
+    cylinders = [support for support in supports if isinstance(support, gp_Cylinder)]
+    if len(spheres) != 1 or len(cylinders) != 1:
+        return []
+    sphere, cylinder = spheres[0], cylinders[0]
+    if abs(sphere.Radius() - cylinder.Radius()) > tolerance:
+        return []
+    axis = cylinder.Axis()
+    center = sphere.Location()
+    origin = axis.Location()
+    direction = np.asarray(axis.Direction().Coord(), dtype=float)
+    offset = np.asarray(center.Coord(), dtype=float) - np.asarray(origin.Coord(), dtype=float)
+    foot = np.asarray(origin.Coord(), dtype=float) + (offset @ direction) * direction
+    if np.linalg.norm(np.asarray(center.Coord(), dtype=float) - foot) > tolerance:
+        return []
+    circle = gp_Circ(gp_Ax2(_point(foot), axis.Direction()), cylinder.Radius())
+    return [Geom_Circle(circle)]
+
+
 def _intersection_edge(
     first: _SurfaceModel,
     second: _SurfaceModel,
@@ -435,15 +564,21 @@ def _intersection_edge(
     end: _CanonicalVertex | None = None,
     maximum_error_factor: float = 8.0,
 ) -> _TrimEdge | None:
+    curves = _tangent_trim_curves(first, second, tolerance)
     try:
         intersection = GeomAPI_IntSS(first.surface, second.surface, tolerance)
+        if intersection.IsDone():
+            curves.extend(
+                intersection.Line(index) for index in range(1, intersection.NbLines() + 1)
+            )
     except Exception:
-        return None
-    if not intersection.IsDone() or intersection.NbLines() == 0:
+        pass
+    if not curves:
         return None
     best: tuple[float, object, np.ndarray] | None = None
-    for index in range(1, intersection.NbLines() + 1):
-        curve = intersection.Line(index)
+    for curve in curves:
+        if not _usable_intersection_curve(curve):
+            continue
         error, parameters = _project_parameters(points, curve)
         if len(parameters) == 0:
             continue
@@ -554,15 +689,21 @@ def _wrapped_intersection_trim_chain(
 
     if start is None or end is None or len(points) < 3:
         return []
+    curves = _tangent_trim_curves(first, second, tolerance)
     try:
         intersection = GeomAPI_IntSS(first.surface, second.surface, tolerance)
+        if intersection.IsDone():
+            curves.extend(
+                intersection.Line(index) for index in range(1, intersection.NbLines() + 1)
+            )
     except Exception:
-        return []
-    if not intersection.IsDone() or intersection.NbLines() == 0:
+        pass
+    if not curves:
         return []
     best: tuple[float, object, np.ndarray] | None = None
-    for index in range(1, intersection.NbLines() + 1):
-        curve = intersection.Line(index)
+    for curve in curves:
+        if not _usable_intersection_curve(curve):
+            continue
         error, parameters = _project_parameters(points, curve)
         if len(parameters) == 0 or not math.isfinite(error):
             continue
@@ -4782,6 +4923,7 @@ def _closed_component_brep(
     data: MeshData,
     progress_callback: Callable[[str], None] | None,
     trimming_tolerance_scale: float = 1.0,
+    facet_budget: int | None = None,
 ) -> SurfaceBRepResult | None:
     components = trimesh.graph.connected_components(
         data.mesh.face_adjacency, nodes=np.arange(len(data.mesh.faces)), min_len=1
@@ -4826,8 +4968,12 @@ def _closed_component_brep(
         local = replace(
             data, mesh=mesh, section_cache={}, shell_face_indices=None, shell_parents=None,
         )
+        remaining = None
+        if facet_budget is not None:
+            # One budget for the whole model, shared across its bodies.
+            remaining = facet_budget - sum(result.faceted_face_count for result in results)
         result = _build_surface_brep_single(
-            local, progress_callback, trimming_tolerance_scale,
+            local, progress_callback, trimming_tolerance_scale, remaining,
         )
         prefix = f"body-{index + 1}:"
         for patch in result.graph.patches:
@@ -4978,12 +5124,24 @@ def build_surface_brep(
     progress_callback: Callable[[str], None] | None = None,
     *,
     trimming_tolerance_scale: float = 1.0,
+    facet_budget: int | None = None,
 ) -> SurfaceBRepResult:
+    """Build the fitted B-rep.
+
+    ``facet_budget`` limits how many source triangles may be retained as
+    individual B-rep facets. Exceeding it raises ``DenseFacetingAbort`` before
+    the expensive facet construction, sewing and healing of that region.
+    """
+
     result = None
     if isinstance(data, MeshData) and data.mesh.body_count > 1 and data.mesh.is_watertight:
-        result = _closed_component_brep(data, progress_callback, trimming_tolerance_scale)
+        result = _closed_component_brep(
+            data, progress_callback, trimming_tolerance_scale, facet_budget,
+        )
     if result is None:
-        result = _build_surface_brep_single(data, progress_callback, trimming_tolerance_scale)
+        result = _build_surface_brep_single(
+            data, progress_callback, trimming_tolerance_scale, facet_budget,
+        )
     if (
         result.closed
         and getattr(getattr(data, "report", None), "cavity_shell_count", 0)
@@ -5002,8 +5160,24 @@ def _build_surface_brep_single(
     data: MeshData,
     progress_callback: Callable[[str], None] | None = None,
     trimming_tolerance_scale: float = 1.0,
+    facet_budget: int | None = None,
 ) -> SurfaceBRepResult:
-    graph = detect_surface_graph(data)
+    graph = (
+        detect_surface_graph(data, abort_fragmented=True)
+        if facet_budget is not None else detect_surface_graph(data)
+    )
+    if (
+        facet_budget is not None
+        and len(graph.patches) > FRAGMENTED_SURFACE_COUNT
+        and len(data.mesh.faces) < len(graph.patches) * FRAGMENTED_TRIANGLES_PER_SURFACE
+    ):
+        # Noise or sampling defeated recognition: thousands of surfaces of a
+        # few triangles each cannot be trimmed and sewn into a fitted solid,
+        # and trimming their adjacency alone takes far beyond the deadline.
+        raise DenseFacetingAbort(
+            f"recognition split the model into {len(graph.patches):,} surfaces of "
+            f"{len(data.mesh.faces) / len(graph.patches):.1f} triangles on average"
+        )
     if progress_callback is not None:
         progress_callback(
             f"surface_detection_done surfaces={len(graph.patches)} "
@@ -5097,8 +5271,16 @@ def _build_surface_brep_single(
                 f"surface_face_unfitted patch={patch.patch_id} kind={patch.kind}" + details
             )
 
+    def check_facet_budget(additional: int) -> None:
+        if facet_budget is not None and faceted_face_count + additional > facet_budget:
+            raise DenseFacetingAbort(
+                f"retaining {faceted_face_count + additional:,} source triangles as facets "
+                f"exceeds the {facet_budget:,}-facet budget"
+            )
+
     def add_faceted_or_mark(patch: SurfacePatch) -> bool:
         nonlocal faceted_face_count, faceted_patch_count
+        check_facet_budget(len(patch.face_indices))
         try:
             faceted = _faceted_residual_faces(
                 patch,
@@ -5287,6 +5469,7 @@ def _build_surface_brep_single(
                                 f"faces={len(planar_faces)}"
                             )
                         continue
+                    check_facet_budget(len(planar_faces))
                     faces.extend(planar_faces)
                     # Retaining source triangles is still a fallback, even
                     # when every triangle lies on a recognized plane. Keep
@@ -5803,6 +5986,7 @@ def export_surface_brep(
         opt={"write_pcurves": not result.source_mesh_fallback},
     )
     roundtrip = None
+    inspected = False
     if result.closed and verify_roundtrip:
         try:
             roundtrip = load_step_shape(step_path)
@@ -5812,6 +5996,8 @@ def export_surface_brep(
                 and len(roundtrip.Solids()) == result.solid_count
                 and not unowned_geometry_counts(roundtrip)
             )
+            # Only read so far; the delivered STEP is unchanged if it passed.
+            inspected = exchange_valid
         except Exception:
             exchange_valid = False
         if not exchange_valid and roundtrip is not None and result.solid_count == 1:
@@ -5848,14 +6034,28 @@ def export_surface_brep(
         shutil.copy2(source_stl_path, reconstruction_stl)
     elif result.closed and result.valid:
         deflection = max(min(result.sewing_tolerance * 0.5, 0.01), 1e-7)
-        try:
-            export_stl_preview(result.shape, reconstruction_stl, linear_deflection=deflection)
-        except DegeneratePreviewTriangle:
-            if roundtrip is None:
-                raise
-            # STEP round-tripping can regularize trim representations. The retry
-            # must still produce a complete tessellation of the delivered solid.
-            export_stl_preview(roundtrip, reconstruction_stl, linear_deflection=deflection)
+        # STEP round-tripping can regularize trim representations. Without
+        # surface deflection control, and at nearby deflections, the mesher
+        # avoids slivers beside tangent edges that collapse when written as
+        # float32. Every retry must still produce a complete tessellation of
+        # the delivered solid; the first attempt is the established preview.
+        attempts = [(result.shape, deflection, True)]
+        if roundtrip is not None:
+            attempts.append((roundtrip, deflection, True))
+        retry_shape = roundtrip if roundtrip is not None else result.shape
+        attempts.extend(
+            (retry_shape, deflection * factor, False) for factor in (1.0, 0.8, 1.25)
+        )
+        for position, (shape, linear_deflection, controlled) in enumerate(attempts):
+            try:
+                export_stl_preview(
+                    shape, reconstruction_stl, linear_deflection=linear_deflection,
+                    control_surface_deflection=controlled,
+                )
+                break
+            except DegeneratePreviewTriangle:
+                if position == len(attempts) - 1:
+                    raise
     else:
         if not result.shape.exportStl(
             str(reconstruction_stl),
@@ -5865,6 +6065,9 @@ def export_surface_brep(
             parallel=False,
         ):
             raise ValueError("Could not write reconstructed STL preview")
+    if inspected:
+        # Verification reads this STEP next; skip parsing the same bytes again.
+        offer_inspected_step(step_path, roundtrip, valid=True)
     (directory / "surface_graph.json").write_text(
         json.dumps(
             surface_graph_json(

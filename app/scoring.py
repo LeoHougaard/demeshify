@@ -20,7 +20,12 @@ from OCP.TopoDS import TopoDS
 from .cad import export_plan
 from .mesh import MeshData, surface_samples
 from .schemas import ReconstructionPlan, ScoreReport
-from .step import load_step_shape, triangulation_arrays, unowned_geometry_counts
+from .step import (
+    load_step_shape,
+    shape_is_valid,
+    triangulation_arrays,
+    unowned_geometry_counts,
+)
 
 
 @dataclass(slots=True)
@@ -240,7 +245,7 @@ def score_exported_shape(
 
     step_shape = load_step_shape(directory / "reconstruction.step")
     solids = step_shape.Solids()
-    face_count = len(step_shape.Faces()) if step_shape.isValid() else 0
+    face_count = len(step_shape.Faces()) if shape_is_valid(step_shape) else 0
     valid_brep = bool(face_count)
     if len(solids) == 1 and step_shape.wrapped.IsEqual(solids[0].wrapped):
         # The validated root owns every subshape, including any cavity shells.

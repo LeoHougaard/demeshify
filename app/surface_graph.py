@@ -359,6 +359,40 @@ def _edge_chains(edges: np.ndarray) -> list[np.ndarray]:
     return simple_chains
 
 
+
+
+class DenseFacetingAbort(RuntimeError):
+    """The full-resolution B-rep would need more per-triangle facets than allowed."""
+
+
+# Recognition this fragmented cannot be trimmed and sewn into a fitted solid:
+# more surfaces than this, averaging fewer triangles than this each.
+FRAGMENTED_SURFACE_COUNT = 2_000
+FRAGMENTED_TRIANGLES_PER_SURFACE = 30
+
+
+def _is_fragmented(triangle_count: int, surface_count: int) -> bool:
+    return bool(
+        surface_count > FRAGMENTED_SURFACE_COUNT
+        and triangle_count < surface_count * FRAGMENTED_TRIANGLES_PER_SURFACE
+    )
+
+def _adjacency_rows_within(mesh: object, faces: set[int]) -> np.ndarray:
+    """Face-adjacency rows whose two faces both lie in ``faces``, in mesh order.
+
+    Equivalent to scanning every row and keeping those with both faces in the
+    set, without a Python-level pass over the whole mesh for each region.
+    """
+
+    adjacency = np.asarray(mesh.face_adjacency, dtype=np.int64)
+    member = np.zeros(len(mesh.faces), dtype=bool)
+    if faces:
+        member[np.fromiter(faces, dtype=np.int64, count=len(faces))] = True
+    if not len(adjacency):
+        return adjacency.reshape((0, 2))
+    return adjacency[member[adjacency[:, 0]] & member[adjacency[:, 1]]]
+
+
 def _boundary_loops(mesh: object, face_indices: np.ndarray) -> list[np.ndarray]:
     faces = np.asarray(mesh.faces[face_indices], dtype=np.int64)
     if len(faces) == 0:
@@ -416,6 +450,42 @@ def _point_to_polyline_distances(
         projected = start + parameters[:, None] * vector
         distances = np.minimum(distances, np.linalg.norm(points - projected, axis=1))
     return distances
+
+
+
+def _points_near_polyline(
+    points: np.ndarray,
+    polyline: np.ndarray,
+    limit: float,
+) -> np.ndarray:
+    """``_point_to_polyline_distances(points, polyline) <= limit``, skipping far segments.
+
+    A segment whose bounding box is farther than ``limit`` from the points'
+    bounding box along some axis is farther than ``limit`` from every point,
+    so it cannot change the result. The margin covers rounding in the
+    distances; every remaining segment is evaluated exactly as before.
+    """
+
+    if len(points) == 0 or len(polyline) < 2:
+        return _point_to_polyline_distances(points, polyline) <= limit
+    starts, ends = polyline[:-1], polyline[1:]
+    low = np.minimum(starts, ends)
+    high = np.maximum(starts, ends)
+    point_low, point_high = points.min(axis=0), points.max(axis=0)
+    scale = 1.0 + float(max(np.max(np.abs(points)), np.max(np.abs(polyline))))
+    reach = limit + 1e-9 * scale
+    near = np.all((low <= point_high + reach) & (high >= point_low - reach), axis=1)
+    if near.all():
+        return _point_to_polyline_distances(points, polyline) <= limit
+    near_points = np.zeros(len(points), dtype=bool)
+    # Evaluate each maximal run of nearby segments as its own polyline, which
+    # visits exactly those segments with the original arithmetic.
+    kept = np.flatnonzero(near)
+    for run in np.split(kept, np.flatnonzero(np.diff(kept) != 1) + 1):
+        if len(run):
+            segment_points = polyline[run[0]:run[-1] + 2]
+            near_points |= _point_to_polyline_distances(points, segment_points) <= limit
+    return near_points
 
 
 def _ordered_cloud_path(
@@ -2129,39 +2199,41 @@ def _smooth_components(
     available: np.ndarray,
     smooth_angle_degrees: float,
 ) -> list[np.ndarray]:
+    """Connected groups of available faces joined across smooth edges.
+
+    Groups are ordered by their lowest face index and list their faces in
+    ascending order. Only rows between two available faces are examined, so
+    the cost follows the selection rather than the whole mesh; callers ask for
+    many small selections of dense models.
+    """
+
     adjacency = np.asarray(mesh.face_adjacency, dtype=np.int64)
     if len(adjacency) == 0:
         return [np.flatnonzero(available)] if np.any(available) else []
-    normals = np.asarray(mesh.face_normals, dtype=float)
-    normal_alignment = np.einsum(
-        "ij,ij->i",
-        normals[adjacency[:, 0]],
-        normals[adjacency[:, 1]],
-    )
-    smooth = normal_alignment >= math.cos(math.radians(smooth_angle_degrees))
-    smooth &= available[adjacency[:, 0]] & available[adjacency[:, 1]]
-    edges = adjacency[smooth]
-    rows = (
-        np.concatenate((edges[:, 0], edges[:, 1]))
-        if len(edges)
-        else np.empty(0, dtype=np.int64)
-    )
-    columns = (
-        np.concatenate((edges[:, 1], edges[:, 0]))
-        if len(edges)
-        else np.empty(0, dtype=np.int64)
-    )
-    graph = coo_matrix(
-        (np.ones(len(rows), dtype=np.uint8), (rows, columns)),
-        shape=(len(mesh.faces), len(mesh.faces)),
-    )
-    _, labels = connected_components(graph, directed=False)
     selected = np.flatnonzero(available)
     if len(selected) == 0:
         return []
-    order = np.argsort(labels[selected], kind="stable")
+    candidates = adjacency[available[adjacency[:, 0]] & available[adjacency[:, 1]]]
+    normals = np.asarray(mesh.face_normals, dtype=float)
+    normal_alignment = np.einsum(
+        "ij,ij->i",
+        normals[candidates[:, 0]],
+        normals[candidates[:, 1]],
+    )
+    edges = candidates[normal_alignment >= math.cos(math.radians(smooth_angle_degrees))]
+    # Number the selected faces in ascending order. Connected-component labels
+    # then increase with each group's lowest face index, as on the full graph.
+    local = np.searchsorted(selected, edges) if len(edges) else np.empty((0, 2), np.int64)
+    rows = np.concatenate((local[:, 0], local[:, 1]))
+    columns = np.concatenate((local[:, 1], local[:, 0]))
+    graph = coo_matrix(
+        (np.ones(len(rows), dtype=np.uint8), (rows, columns)),
+        shape=(len(selected), len(selected)),
+    )
+    _, labels = connected_components(graph, directed=False)
+    order = np.argsort(labels, kind="stable")
     ordered = selected[order]
-    ordered_labels = labels[ordered]
+    ordered_labels = labels[order]
     return [
         np.asarray(component, dtype=np.int64)
         for component in np.split(
@@ -2255,11 +2327,9 @@ def _bounded_connected_charts(
         return [np.asarray(face_indices, dtype=np.int64)]
     remaining = set(int(index) for index in face_indices)
     adjacency: dict[int, list[int]] = {index: [] for index in remaining}
-    for raw_first, raw_second in np.asarray(mesh.face_adjacency, dtype=np.int64):
-        first, second = int(raw_first), int(raw_second)
-        if first in remaining and second in remaining:
-            adjacency[first].append(second)
-            adjacency[second].append(first)
+    for first, second in _adjacency_rows_within(mesh, remaining).tolist():
+        adjacency[first].append(second)
+        adjacency[second].append(first)
     charts: list[np.ndarray] = []
     while remaining:
         seed = next(iter(remaining))
@@ -2743,6 +2813,11 @@ def _fit_seeded_torus(
     )
 
 
+SPHERE_NODE_SCORED_SPAN = math.sin(0.4)
+STAGED_REGION_FACES = 32
+SPHERE_NODE_SCORED_RADIUS_FRACTION = 0.5
+
+
 def _analytic_inlier_faces(
     fit: _AnalyticFit,
     mesh: object,
@@ -2794,9 +2869,37 @@ def _analytic_inlier_faces(
         expected -= np.sign(axial)[:, None] * tangent * axis
         expected /= np.maximum(np.linalg.norm(expected, axis=1)[:, None], 1e-15)
     elif fit.kind == "sphere":
-        relative = centers - np.asarray(parameters["center"], dtype=float)
+        center = np.asarray(parameters["center"], dtype=float)
+        radius = float(parameters["radius"])
+        relative = centers - center
         lengths = np.linalg.norm(relative, axis=1)
-        residuals = np.abs(lengths - float(parameters["radius"]))
+        residuals = np.abs(lengths - radius)
+        # A triangle's centroid lies inside the sphere by its chord sagitta,
+        # which on a coarse mesh is several times the tolerance even when every
+        # node is on the surface. A small triangle whose nodes are all on the
+        # sphere is scored by its nodes instead; its centroid may then lie
+        # deeper by at most its own sagitta. Large triangles keep the centroid
+        # test, so a flat face cannot pass just because its corners touch.
+        face_points = np.asarray(mesh.vertices[mesh.faces[face_indices]], dtype=float)
+        node_residuals = np.max(
+            np.abs(np.linalg.norm(face_points - center, axis=2) - radius), axis=1,
+        )
+        edges = np.linalg.norm(face_points - np.roll(face_points, 1, axis=1), axis=2)
+        doubled_area = np.linalg.norm(
+            np.cross(face_points[:, 1] - face_points[:, 0], face_points[:, 2] - face_points[:, 0]),
+            axis=1,
+        )
+        circumradius = np.prod(edges, axis=1) / np.maximum(2.0 * doubled_area, 1e-30)
+        # A sphere much larger than the part is a near-plane: it fits a flat
+        # face at every node, and only the centroid test tells them apart.
+        compact = radius <= SPHERE_NODE_SCORED_RADIUS_FRACTION * float(
+            np.linalg.norm(np.asarray(mesh.extents, dtype=float))
+        )
+        small = compact & (circumradius <= radius * SPHERE_NODE_SCORED_SPAN)
+        span = np.minimum(circumradius, radius)
+        sagitta = radius - np.sqrt(np.maximum(radius**2 - span**2, 0.0))
+        node_scored = small & (residuals <= sagitta + distance_tolerance)
+        residuals = np.where(node_scored, node_residuals, residuals)
         expected = relative / np.maximum(lengths[:, None], 1e-15)
     else:
         axis = np.asarray(parameters["axis"], dtype=float)
@@ -2845,6 +2948,8 @@ def _extract_local_analytic_regions(
     minimum_area: float,
     *,
     allowed_kinds: tuple[str, ...] = ("cylinder",),
+    maximum_regions: int | None = None,
+    kind_stages: tuple[tuple[str, ...], ...] | None = None,
 ) -> tuple[list[tuple[_AnalyticFit, np.ndarray]], list[np.ndarray]]:
     """Detect tangent primitives by deterministic local-sample consensus."""
 
@@ -2853,17 +2958,19 @@ def _extract_local_analytic_regions(
     if len(remaining) < 20:
         return [], [np.asarray(sorted(remaining), dtype=np.int64)]
     neighbors: dict[int, list[int]] = {index: [] for index in remaining}
-    for raw_first, raw_second in np.asarray(mesh.face_adjacency, dtype=np.int64):
-        first, second = int(raw_first), int(raw_second)
-        if first in remaining and second in remaining:
-            neighbors[first].append(second)
-            neighbors[second].append(first)
+    for first, second in _adjacency_rows_within(mesh, remaining).tolist():
+        neighbors[first].append(second)
+        neighbors[second].append(first)
     detected: list[tuple[_AnalyticFit, np.ndarray]] = []
+    stages = kind_stages if kind_stages is not None else (allowed_kinds,)
+    sample_fits: dict[tuple[object, ...], _AnalyticFit | None] = {}
+    refined_fits: dict[tuple[object, ...], _AnalyticFit | None] = {}
     # Very large filleted parts can contain many distinct cylinders in one
     # tangent chain. On smaller mixed/freeform models, a deep peel starts
     # approximating local B-spline fragments as unrelated primitives, so keep
     # the conservative historical cap there.
-    maximum_regions = 24 if len(mesh.faces) >= 60_000 else 4
+    if maximum_regions is None:
+        maximum_regions = 24 if len(mesh.faces) >= 60_000 else 4
     for _ in range(maximum_regions):
         if len(remaining) < 20:
             break
@@ -2940,114 +3047,132 @@ def _extract_local_analytic_regions(
                 if len(visited) >= 8:
                     samples.append(np.asarray(sorted(visited), dtype=np.int64))
 
-        seen_samples: set[tuple[int, ...]] = set()
-        for sample in samples:
-            sample_key = tuple(int(value) for value in sample)
-            if sample_key in seen_samples:
-                continue
-            seen_samples.add(sample_key)
-            fit = _fit_component(
-                data,
-                sample,
-                distance_tolerance * 2,
-                normal_tolerance_degrees * 1.25,
-                torus_max_nfev=30,
-                allowed_kinds=allowed_kinds,
-            )
-            if fit is None:
-                continue
-            inliers = _analytic_inlier_faces(
-                fit,
-                mesh,
-                ordered_remaining,
-                distance_tolerance,
-                normal_tolerance_degrees,
-            )
-            available = np.zeros(len(mesh.faces), dtype=bool)
-            available[inliers] = True
-            for component in _smooth_components(mesh, available, 30.0):
-                area = float(np.sum(mesh.area_faces[component]))
-                if len(component) < 12 or area < minimum_area:
+        # Kinds are tried in stages, simpler kinds first.
+        for stage_kinds in stages:
+            # A small region from a simpler kind can be a local fit to part of
+            # a larger cone or torus, so later stages still run and the larger
+            # region wins, unless the simpler kind already claimed a large one.
+            if best is not None and len(best[2]) >= STAGED_REGION_FACES:
+                break
+            seen_samples: set[tuple[int, ...]] = set()
+            for sample in samples:
+                sample_key = tuple(int(value) for value in sample)
+                if sample_key in seen_samples:
                     continue
-                refinement_faces = component[
-                    np.linspace(
-                        0,
-                        len(component) - 1,
-                        min(240, len(component)),
-                        dtype=int,
+                seen_samples.add(sample_key)
+                # Fits depend only on the sample's faces, and most samples recur
+                # unchanged in later rounds, so reuse them within this call.
+                if (stage_kinds, sample_key) in sample_fits:
+                    fit = sample_fits[(stage_kinds, sample_key)]
+                else:
+                    fit = _fit_component(
+                        data,
+                        sample,
+                        distance_tolerance * 2,
+                        normal_tolerance_degrees * 1.25,
+                        torus_max_nfev=30,
+                        allowed_kinds=stage_kinds,
                     )
-                ]
-                refined = _fit_component(
-                    data,
-                    refinement_faces,
-                    distance_tolerance,
-                    normal_tolerance_degrees,
-                    torus_max_nfev=45,
-                    allowed_kinds=allowed_kinds,
-                )
-                if refined is None and fit.kind == "cylinder":
-                    axis = np.asarray(fit.parameters["axis"], dtype=float)
-                    origin = np.asarray(fit.parameters["origin"], dtype=float)
-                    radius = float(fit.parameters["radius"])
-                    component_vertices = np.unique(mesh.faces[component])
-                    component_points = np.asarray(
-                        mesh.vertices[component_vertices],
-                        dtype=float,
-                    )
-                    relative = component_points - origin
-                    axial = relative @ axis
-                    radial = relative - np.outer(axial, axis)
-                    errors = np.abs(np.linalg.norm(radial, axis=1) - radius)
-                    rms_error, max_error = _fit_statistics(errors)
-                    centers = np.asarray(
-                        mesh.triangles_center[component],
-                        dtype=float,
-                    )
-                    measured = np.asarray(mesh.face_normals[component], dtype=float)
-                    center_relative = centers - origin
-                    center_axial = center_relative @ axis
-                    expected = center_relative - np.outer(center_axial, axis)
-                    expected /= np.maximum(
-                        np.linalg.norm(expected, axis=1)[:, None],
-                        1e-15,
-                    )
-                    normal_error = _normal_error_degrees(measured, expected)
-                    if (
-                        rms_error <= distance_tolerance
-                        and max_error <= distance_tolerance * 0.5
-                        and normal_error <= normal_tolerance_degrees
-                    ):
-                        parameters = dict(fit.parameters)
-                        parameters["start"] = float(np.min(axial))
-                        parameters["end"] = float(np.max(axial))
-                        refined = _AnalyticFit(
-                            kind="cylinder",
-                            parameters=parameters,
-                            rms_error=rms_error,
-                            max_error=max_error,
-                            normal_error_degrees=normal_error,
-                            score=_fit_score(
-                                rms_error,
-                                max_error,
-                                normal_error,
-                                distance_tolerance,
-                                normal_tolerance_degrees,
-                                0.02,
-                            ),
-                        )
-                if refined is None:
+                    sample_fits[(stage_kinds, sample_key)] = fit
+                if fit is None:
                     continue
-                confirmed = _analytic_inlier_faces(
-                    refined,
+                inliers = _analytic_inlier_faces(
+                    fit,
                     mesh,
-                    component,
+                    ordered_remaining,
                     distance_tolerance,
                     normal_tolerance_degrees,
                 )
-                if len(confirmed) < len(component) * 0.95:
-                    continue
-                if best is None or area > best[0]:
-                    best = (area, refined, component)
+                available = np.zeros(len(mesh.faces), dtype=bool)
+                available[inliers] = True
+                for component in _smooth_components(mesh, available, 30.0):
+                    area = float(np.sum(mesh.area_faces[component]))
+                    if len(component) < 12 or area < minimum_area:
+                        continue
+                    refinement_faces = component[
+                        np.linspace(
+                            0,
+                            len(component) - 1,
+                            min(240, len(component)),
+                            dtype=int,
+                        )
+                    ]
+                    refinement_key = tuple(int(value) for value in refinement_faces)
+                    if (stage_kinds, refinement_key) in refined_fits:
+                        refined = refined_fits[(stage_kinds, refinement_key)]
+                    else:
+                        refined = _fit_component(
+                            data,
+                            refinement_faces,
+                            distance_tolerance,
+                            normal_tolerance_degrees,
+                            torus_max_nfev=45,
+                            allowed_kinds=stage_kinds,
+                        )
+                        refined_fits[(stage_kinds, refinement_key)] = refined
+                    if refined is None and fit.kind == "cylinder":
+                        axis = np.asarray(fit.parameters["axis"], dtype=float)
+                        origin = np.asarray(fit.parameters["origin"], dtype=float)
+                        radius = float(fit.parameters["radius"])
+                        component_vertices = np.unique(mesh.faces[component])
+                        component_points = np.asarray(
+                            mesh.vertices[component_vertices],
+                            dtype=float,
+                        )
+                        relative = component_points - origin
+                        axial = relative @ axis
+                        radial = relative - np.outer(axial, axis)
+                        errors = np.abs(np.linalg.norm(radial, axis=1) - radius)
+                        rms_error, max_error = _fit_statistics(errors)
+                        centers = np.asarray(
+                            mesh.triangles_center[component],
+                            dtype=float,
+                        )
+                        measured = np.asarray(mesh.face_normals[component], dtype=float)
+                        center_relative = centers - origin
+                        center_axial = center_relative @ axis
+                        expected = center_relative - np.outer(center_axial, axis)
+                        expected /= np.maximum(
+                            np.linalg.norm(expected, axis=1)[:, None],
+                            1e-15,
+                        )
+                        normal_error = _normal_error_degrees(measured, expected)
+                        if (
+                            rms_error <= distance_tolerance
+                            and max_error <= distance_tolerance * 0.5
+                            and normal_error <= normal_tolerance_degrees
+                        ):
+                            parameters = dict(fit.parameters)
+                            parameters["start"] = float(np.min(axial))
+                            parameters["end"] = float(np.max(axial))
+                            refined = _AnalyticFit(
+                                kind="cylinder",
+                                parameters=parameters,
+                                rms_error=rms_error,
+                                max_error=max_error,
+                                normal_error_degrees=normal_error,
+                                score=_fit_score(
+                                    rms_error,
+                                    max_error,
+                                    normal_error,
+                                    distance_tolerance,
+                                    normal_tolerance_degrees,
+                                    0.02,
+                                ),
+                            )
+                    if refined is None:
+                        continue
+                    confirmed = _analytic_inlier_faces(
+                        refined,
+                        mesh,
+                        component,
+                        distance_tolerance,
+                        normal_tolerance_degrees,
+                    )
+                    if len(confirmed) < len(component) * 0.95:
+                        continue
+                    if best is None or area > best[0]:
+                        best = (area, refined, component)
         if best is None:
             break
         _, fit, component = best
@@ -3224,11 +3349,9 @@ def _extract_local_torus_regions(
     if len(remaining) < 40:
         return [], [np.asarray(sorted(remaining), dtype=np.int64)]
     neighbors: dict[int, list[int]] = {index: [] for index in remaining}
-    for raw_first, raw_second in np.asarray(mesh.face_adjacency, dtype=np.int64):
-        first, second = int(raw_first), int(raw_second)
-        if first in remaining and second in remaining:
-            neighbors[first].append(second)
-            neighbors[second].append(first)
+    for first, second in _adjacency_rows_within(mesh, remaining).tolist():
+        neighbors[first].append(second)
+        neighbors[second].append(first)
     detected: list[tuple[_AnalyticFit, np.ndarray]] = []
     # Use the extended peel only for dense models where many true fillets can
     # share one connected region; retain the conservative cap for smaller
@@ -3358,6 +3481,799 @@ def _extract_local_torus_regions(
     return detected, residuals
 
 
+
+# Blend-network peel of residual freeform regions (see detect_surface_graph).
+BLEND_NETWORK_MINIMUM_FACES = 40
+BLEND_NETWORK_REGIONS = 64
+BLEND_NETWORK_COVERAGE = 0.95
+BLEND_NETWORK_KINDS = ("cylinder", "cone", "sphere", "torus")
+# Cylinders and spheres have cheap closed-form fits and are the simplest
+# explanation when they fit; cones and tori are tried only when they do not.
+BLEND_NETWORK_KIND_STAGES = (("cylinder", "sphere"), ("cone", "torus"))
+BLEND_NETWORK_PROBE_SEEDS = 8
+BLEND_NETWORK_PROBE_FACES = 24
+BLEND_NETWORK_PROBE_HITS = 2
+BLEND_NETWORK_PROBE_CONE_ATTEMPTS = 4
+
+
+def _blend_network_probe(
+    data: MeshData,
+    face_indices: np.ndarray,
+    distance_tolerance: float,
+    normal_tolerance_degrees: float,
+) -> bool:
+    """Whether enough small neighbourhoods of a freeform region fit a primitive.
+
+    A blend network is made of primitives, so most small neighbourhoods fit
+    one: measured blend networks fit at least three of eight probes, mostly six
+    to eight. A genuine freeform loft can look locally spherical in one probe
+    at most. Requiring two hits rejects it here and avoids the much larger
+    sample set of the full peel. The probe uses the peel's first-pass fit and
+    tolerances, so it only decides whether to run the peel, never what the
+    peel finds.
+
+    The cheap closed-form kinds go first over every seed. Fillet networks pass
+    on those alone; only chamfer bands need the iterative cone fit, so the cone
+    pass makes at most four attempts, and one cone hit is enough: lofts never
+    produced one in measurement, while a coarse chamfer band may offer only
+    one. Tori never
+    decided a probe in measurement, and their fit is the slowest, so the probe
+    leaves them to the full peel.
+    """
+
+    mesh = data.mesh
+    remaining = set(int(index) for index in face_indices)
+    neighbors: dict[int, list[int]] = {index: [] for index in remaining}
+    for first, second in _adjacency_rows_within(mesh, remaining).tolist():
+        neighbors[first].append(second)
+        neighbors[second].append(first)
+    ordered = np.asarray(sorted(remaining), dtype=np.int64)
+    seeds = ordered[
+        np.linspace(0, len(ordered) - 1, min(BLEND_NETWORK_PROBE_SEEDS, len(ordered)), dtype=int)
+    ]
+    samples = []
+    for raw_seed in seeds:
+        seed = int(raw_seed)
+        queue, visited, cursor = [seed], {seed}, 0
+        while cursor < len(queue) and len(visited) < BLEND_NETWORK_PROBE_FACES:
+            current = queue[cursor]
+            cursor += 1
+            for candidate in neighbors[current]:
+                if candidate in visited:
+                    continue
+                visited.add(candidate)
+                queue.append(candidate)
+                if len(visited) >= BLEND_NETWORK_PROBE_FACES:
+                    break
+        if len(visited) >= 8:
+            samples.append(np.asarray(sorted(visited), dtype=np.int64))
+    unmatched = list(samples)
+    hits = 0
+    for kinds in (("cylinder", "sphere"), ("cone",)):
+        if kinds == ("cone",):
+            unmatched = unmatched[:BLEND_NETWORK_PROBE_CONE_ATTEMPTS]
+        still_unmatched = []
+        for sample in unmatched:
+            fit = _fit_component(
+                data,
+                sample,
+                distance_tolerance * 2,
+                normal_tolerance_degrees * 1.25,
+                torus_max_nfev=30,
+                allowed_kinds=kinds,
+            )
+            if fit is None:
+                still_unmatched.append(sample)
+                continue
+            # Freeform lofts never produced a cone hit in measurement, while a
+            # coarse chamfer band can offer only one, so a cone hit decides.
+            if kinds == ("cone",):
+                return True
+            hits += 1
+            if hits >= BLEND_NETWORK_PROBE_HITS:
+                return True
+        unmatched = still_unmatched
+    return False
+
+
+PLANE_PROMOTION_NODE_FACTOR = 0.1
+PLANE_PROMOTION_NORMAL_DEGREES = 0.25
+
+
+def _passes_plane_promotion_gate(
+    mesh: object, face_indices: np.ndarray, tolerance: float,
+) -> bool:
+    """The final plane promotion's gate: every node and normal on one plane."""
+
+    indices = np.asarray(face_indices, dtype=np.int64)
+    if not len(indices):
+        return False
+    normals = np.asarray(mesh.face_normals, dtype=float)[indices]
+    weights = np.asarray(mesh.area_faces[indices], dtype=float)
+    normal = np.average(normals, axis=0, weights=weights)
+    normal /= max(float(np.linalg.norm(normal)), 1e-12)
+    centers = np.asarray(mesh.triangles_center, dtype=float)[indices]
+    origin = np.average(centers, axis=0, weights=weights)
+    vertices = np.asarray(mesh.vertices[np.unique(mesh.faces[indices])], dtype=float)
+    max_error = float(np.max(np.abs((vertices - origin) @ normal)))
+    normal_error = _normal_error_degrees(normals, np.tile(normal, (len(indices), 1)))
+    return (
+        max_error <= max(tolerance * PLANE_PROMOTION_NODE_FACTOR, 1e-8)
+        and normal_error <= PLANE_PROMOTION_NORMAL_DEGREES
+    )
+
+
+def _promoted_plane(
+    mesh: object,
+    indices: np.ndarray,
+    origin: np.ndarray,
+    normal: np.ndarray,
+    rms_error: float,
+    max_error: float,
+    patch_id: str,
+) -> PlanarPatch:
+    """A planar patch over faces that already passed the promotion gate."""
+
+    x_direction, y_direction = _plane_basis(normal)
+    loops_3d = _boundary_loops(mesh, indices)
+    loops_2d = [
+        np.column_stack(((loop - origin) @ x_direction, (loop - origin) @ y_direction))
+        for loop in loops_3d
+    ]
+    polygons = [
+        Polygon(loop).buffer(0)
+        for loop in loops_2d
+        if len(loop) >= 4 and Polygon(loop).area > 0
+    ]
+    polygon = max(polygons, key=lambda item: item.area) if polygons else None
+    return PlanarPatch(
+        patch_id=patch_id,
+        face_indices=indices,
+        vertex_indices=np.unique(mesh.faces[indices]),
+        origin=origin,
+        normal=normal,
+        x_direction=x_direction,
+        y_direction=y_direction,
+        area=float(np.sum(mesh.area_faces[indices])),
+        boundary_loops=loops_2d,
+        polygon=polygon,
+        boundary_loops_3d=loops_3d,
+        rms_error=rms_error,
+        max_error=max_error,
+    )
+
+
+def _absorb_peel_leftovers(
+    data: MeshData,
+    detected: list[tuple[_AnalyticFit, np.ndarray]],
+    residuals: list[np.ndarray],
+    distance_tolerance: float,
+    normal_tolerance_degrees: float,
+) -> tuple[list[tuple[_AnalyticFit, np.ndarray]], list[np.ndarray]]:
+    """Give leftover triangles of a peel to an adjacent region they fit.
+
+    On a coarse mesh a peeled region can stop short of its true boundary, and
+    a region fitted from part of its surface can be slightly off. A leftover
+    triangle joins a region it shares a node with when that region's fit
+    accepts it under the ordinary inlier test. A region that grew is refitted
+    on all its faces, and the refit is kept only if it still accepts every one
+    of them. Joining and refitting repeat until nothing changes. Exactly
+    planar leftovers are left for the plane promotion.
+    """
+
+    mesh = data.mesh
+    if not detected or not residuals:
+        return detected, residuals
+    regions = [(fit, np.asarray(component, dtype=np.int64)) for fit, component in detected]
+    candidates = [
+        int(face)
+        for component in residuals
+        if not _is_exactly_planar(mesh, component, distance_tolerance)
+        for face in component
+    ]
+    if not candidates:
+        return detected, residuals
+    absorbed: set[int] = set()
+    changed = True
+    while changed:
+        changed = False
+        grown: set[int] = set()
+        nodes = [set(np.unique(mesh.faces[component]).tolist()) for _, component in regions]
+        for face in candidates:
+            if face in absorbed:
+                continue
+            corners = set(mesh.faces[face].tolist())
+            for index, (fit, component) in enumerate(regions):
+                if corners.isdisjoint(nodes[index]):
+                    continue
+                accepted = _analytic_inlier_faces(
+                    fit, mesh, np.asarray([face]), distance_tolerance, normal_tolerance_degrees,
+                )
+                if len(accepted):
+                    regions[index] = (fit, np.union1d(component, [face]))
+                    nodes[index] |= corners
+                    absorbed.add(face)
+                    grown.add(index)
+                    changed = True
+                    break
+        for index in sorted(grown):
+            fit, component = regions[index]
+            refit = _fit_component(
+                data, component, distance_tolerance, normal_tolerance_degrees,
+                allowed_kinds=(fit.kind,),
+            )
+            if refit is not None and len(_analytic_inlier_faces(
+                refit, mesh, component, distance_tolerance, normal_tolerance_degrees,
+            )) == len(component):
+                regions[index] = (refit, component)
+    if not absorbed:
+        return detected, residuals
+    remaining = np.zeros(len(mesh.faces), dtype=bool)
+    for component in residuals:
+        remaining[np.asarray(component, dtype=np.int64)] = True
+    remaining[np.fromiter(absorbed, dtype=np.int64)] = False
+    return regions, _smooth_components(mesh, remaining, 30.0)
+
+
+def _merge_split_cones(
+    data: MeshData,
+    cones: list[object],
+    cylinders: list[CylindricalPatch],
+    face_patch_ids: np.ndarray,
+    distance_tolerance: float,
+    normal_tolerance_degrees: float,
+) -> tuple[list[object], list[CylindricalPatch]]:
+    """Rejoin a cone that region growing split into pieces.
+
+    The peel grows each region from its best local sample, so the middle of a
+    chamfer cone can be claimed first by a cylinder that fits it locally,
+    leaving a cone piece on either side. Two adjacent cone pieces merge, and a
+    cylinder merges together with all of its adjacent cone pieces when there
+    are at least two, only if one cone fit covers every face of the union
+    under the ordinary node, normal and inlier checks. A cylinder next to a
+    single cone is a different surface, so it is never absorbed.
+    """
+
+    mesh = data.mesh
+    cones, cylinders = list(cones), list(cylinders)
+    changed = False
+
+    def covering_cone(union: np.ndarray) -> _AnalyticFit | None:
+        fit = _fit_component(
+            data, union, distance_tolerance, normal_tolerance_degrees,
+            allowed_kinds=("cone",),
+        )
+        if fit is None or len(_analytic_inlier_faces(
+            fit, mesh, union, distance_tolerance, normal_tolerance_degrees,
+        )) != len(union):
+            return None
+        return fit
+
+    merged = True
+    while merged:
+        merged = False
+        cone_nodes = [set(patch.vertex_indices.tolist()) for patch in cones]
+        for position, cylinder in enumerate(cylinders):
+            nodes = set(cylinder.vertex_indices.tolist())
+            touching = [
+                index for index, other in enumerate(cone_nodes) if not nodes.isdisjoint(other)
+            ]
+            if len(touching) < 2:
+                continue
+            union = np.union1d(
+                cylinder.face_indices,
+                np.concatenate([cones[index].face_indices for index in touching]),
+            )
+            fit = covering_cone(union)
+            if fit is None:
+                continue
+            keep = touching[0]
+            cones[keep] = _make_analytic_patch(mesh, fit, union, keep + 1)
+            for index in sorted(touching[1:], reverse=True):
+                del cones[index]
+            del cylinders[position]
+            merged = changed = True
+            break
+        if merged:
+            continue
+        for first in range(len(cones)):
+            for second in range(first + 1, len(cones)):
+                if cone_nodes[first].isdisjoint(cone_nodes[second]):
+                    continue
+                union = np.union1d(cones[first].face_indices, cones[second].face_indices)
+                fit = covering_cone(union)
+                if fit is None:
+                    continue
+                cones[first] = _make_analytic_patch(mesh, fit, union, first + 1)
+                del cones[second]
+                merged = changed = True
+                break
+            if merged:
+                break
+    if changed:
+        for index, patch in enumerate(cones, start=1):
+            patch.patch_id = f"cone-{index:03d}"
+            face_patch_ids[patch.face_indices] = patch.patch_id
+        for index, patch in enumerate(cylinders, start=1):
+            patch.patch_id = f"cylinder-{index:03d}"
+            face_patch_ids[patch.face_indices] = patch.patch_id
+    return cones, cylinders
+
+
+def _node_errors(patch: object, points: np.ndarray) -> np.ndarray:
+    """Distances of points from a cylinder's or cone's surface."""
+
+    if isinstance(patch, CylindricalPatch):
+        relative = points - patch.origin
+        radial = relative - np.outer(relative @ patch.axis, patch.axis)
+        return np.abs(np.linalg.norm(radial, axis=1) - patch.radius)
+    relative = points - patch.apex
+    axial = relative @ patch.axis
+    radial = np.linalg.norm(relative - np.outer(axial, patch.axis), axis=1)
+    return np.abs(radial - np.abs(axial) * math.tan(patch.semi_angle))
+
+
+def _faces_onto_cylinders(
+    mesh: object,
+    faces: list[int],
+    cylinders: list[object],
+    tolerance: float,
+) -> dict[int, object] | None:
+    """Assign every face to a cylinder or cone it reaches and fits by its nodes.
+
+    A face reaches a surface by sharing a node with it or with a face already
+    assigned to it, so a run of strips can join through each other. Returns
+    None unless every face is assigned.
+    """
+
+    destinations: dict[int, CylindricalPatch] = {}
+    reach = {id(other): set(other.vertex_indices.tolist()) for other in cylinders}
+    pending = list(faces)
+    progress = True
+    while pending and progress:
+        progress = False
+        for face in list(pending):
+            nodes = mesh.faces[face]
+            points = np.asarray(mesh.vertices[nodes], dtype=float)
+            for other in cylinders:
+                if reach[id(other)].isdisjoint(nodes.tolist()):
+                    continue
+                if np.all(_node_errors(other, points) <= tolerance):
+                    destinations[face] = other
+                    reach[id(other)].update(nodes.tolist())
+                    pending.remove(face)
+                    progress = True
+                    break
+    return None if pending else destinations
+
+
+def _refresh_cylinder(mesh: object, patch: CylindricalPatch) -> None:
+    patch.vertex_indices = np.unique(mesh.faces[patch.face_indices])
+    patch.area = float(np.sum(mesh.area_faces[patch.face_indices]))
+    patch.boundary_loops = _boundary_loops(mesh, patch.face_indices)
+    nodes = np.asarray(mesh.vertices[patch.vertex_indices], dtype=float)
+    axial = (nodes - patch.origin) @ patch.axis
+    patch.start, patch.end = float(np.min(axial)), float(np.max(axial))
+
+
+FREEFORM_SLIVER_FACES = 32
+
+
+def _absorb_freeform_slivers(
+    mesh: object,
+    freeforms: list[FreeformPatch],
+    cylinders: list[CylindricalPatch],
+    planes: list[PlanarPatch],
+    face_patch_ids: np.ndarray,
+    tolerance: float,
+    normal_tolerance_degrees: float,
+) -> list[FreeformPatch]:
+    """Absorb small freeform slivers that adjacent cylinders and planes explain.
+
+    Where a fillet meets a plane tangentially, its last strips can survive as
+    a small freeform patch. Each triangle may join a cylinder or plane it
+    reaches (by a shared node, directly or through triangles already joined)
+    when all three nodes lie on that surface within tolerance; for a plane its
+    normal must also agree. A sliver is absorbed only if every triangle joins.
+    """
+
+    normals = np.asarray(mesh.face_normals, dtype=float)
+    cos_limit = math.cos(math.radians(normal_tolerance_degrees))
+    kept: list[FreeformPatch] = []
+    touched: set[int] = set()
+    for patch in freeforms:
+        faces = np.asarray(patch.face_indices, dtype=np.int64).tolist()
+        if not faces or len(faces) > FREEFORM_SLIVER_FACES:
+            kept.append(patch)
+            continue
+        surfaces = [*cylinders, *planes]
+        reach = {id(other): set(other.vertex_indices.tolist()) for other in surfaces}
+        destinations: dict[int, object] = {}
+        pending = list(faces)
+        progress = True
+        while pending and progress:
+            progress = False
+            for face in list(pending):
+                nodes = mesh.faces[face]
+                points = np.asarray(mesh.vertices[nodes], dtype=float)
+                for other in surfaces:
+                    if reach[id(other)].isdisjoint(nodes.tolist()):
+                        continue
+                    if isinstance(other, CylindricalPatch):
+                        relative = points - other.origin
+                        radial = relative - np.outer(relative @ other.axis, other.axis)
+                        errors = np.abs(np.linalg.norm(radial, axis=1) - other.radius)
+                        fits = bool(np.all(errors <= tolerance))
+                    else:
+                        errors = np.abs((points - other.origin) @ other.normal)
+                        fits = bool(
+                            np.all(errors <= tolerance)
+                            and abs(float(normals[face] @ other.normal)) >= cos_limit
+                        )
+                    if fits:
+                        destinations[face] = other
+                        reach[id(other)].update(nodes.tolist())
+                        pending.remove(face)
+                        progress = True
+                        break
+        if pending:
+            kept.append(patch)
+            continue
+        for face, other in destinations.items():
+            other.face_indices = np.union1d(other.face_indices, [face])
+            face_patch_ids[face] = other.patch_id
+            touched.add(id(other))
+    if not touched:
+        return freeforms
+    for patch in cylinders:
+        if id(patch) in touched:
+            _refresh_cylinder(mesh, patch)
+    for index, plane in enumerate(planes):
+        if id(plane) in touched:
+            indices = np.asarray(plane.face_indices, dtype=np.int64)
+            nodes = np.asarray(mesh.vertices[np.unique(mesh.faces[indices])], dtype=float)
+            rms_error, max_error = _fit_statistics((nodes - plane.origin) @ plane.normal)
+            planes[index] = _promoted_plane(
+                mesh, indices, plane.origin, plane.normal, rms_error, max_error, plane.patch_id,
+            )
+    for index, patch in enumerate(kept, start=1):
+        patch.patch_id = f"freeform-{index:03d}"
+        face_patch_ids[patch.face_indices] = patch.patch_id
+    return kept
+
+
+def _release_flat_extrusions(
+    mesh: object,
+    extrusions: list[LinearExtrusionPatch],
+    cylinders: list[CylindricalPatch],
+    planar_patches: list[PlanarPatch],
+    face_patch_ids: np.ndarray,
+    tolerance: float,
+) -> list[LinearExtrusionPatch]:
+    """Return fillet strips grown into extrusions to their cylinders.
+
+    A wall and the fillet that rounds its edge are tangent, so they can be
+    grown as one extrusion whose profile is a line and an arc, and a short run
+    of fillet strips can be left as an extrusion of its own. An extrusion all
+    of whose faces fit adjacent cylinders joins them. Otherwise, when the
+    faces coplanar with its largest face pass the plane promotion gate and
+    hold most of its area, and every other face fits an adjacent cylinder,
+    those faces move and the wall becomes a plane. Passes repeat, because one
+    release can connect the next extrusion to its cylinder.
+    """
+
+    normals = np.asarray(mesh.face_normals, dtype=float)
+    areas = np.asarray(mesh.area_faces, dtype=float)
+    remaining = list(extrusions)
+    received: set[int] = set()
+    changed = True
+    while changed:
+        changed = False
+        for patch in list(remaining):
+            indices = np.asarray(patch.face_indices, dtype=np.int64)
+            if len(indices) == 0:
+                continue
+            whole = _faces_onto_cylinders(mesh, indices.tolist(), cylinders, tolerance)
+            flat = np.empty(0, dtype=np.int64)
+            if whole is None:
+                largest = indices[int(np.argmax(areas[indices]))]
+                alignment = np.clip(normals[indices] @ normals[largest], -1.0, 1.0)
+                coplanar = np.degrees(np.arccos(alignment)) <= PLANE_PROMOTION_NORMAL_DEGREES
+                flat, rest = indices[coplanar], indices[~coplanar]
+                if (
+                    not len(rest)
+                    or float(np.sum(areas[flat])) < 0.5 * patch.area
+                    or not _passes_plane_promotion_gate(mesh, flat, tolerance)
+                ):
+                    continue
+                whole = _faces_onto_cylinders(mesh, rest.tolist(), cylinders, tolerance)
+                if whole is None:
+                    continue
+            for face, other in whole.items():
+                other.face_indices = np.union1d(other.face_indices, [face])
+                other.vertex_indices = np.unique(mesh.faces[other.face_indices])
+                face_patch_ids[face] = other.patch_id
+                received.add(id(other))
+            if len(flat):
+                weights = areas[flat]
+                normal = np.average(normals[flat], axis=0, weights=weights)
+                normal /= max(float(np.linalg.norm(normal)), 1e-12)
+                origin = np.average(
+                    np.asarray(mesh.triangles_center, dtype=float)[flat], axis=0,
+                    weights=weights,
+                )
+                nodes = np.asarray(mesh.vertices[np.unique(mesh.faces[flat])], dtype=float)
+                rms_error, max_error = _fit_statistics((nodes - origin) @ normal)
+                plane = _promoted_plane(
+                    mesh, flat, origin, normal, rms_error, max_error,
+                    f"plane-{len(planar_patches) + 1:03d}",
+                )
+                planar_patches.append(plane)
+                face_patch_ids[flat] = plane.patch_id
+            remaining.remove(patch)
+            changed = True
+    for patch in cylinders:
+        if id(patch) in received:
+            if isinstance(patch, CylindricalPatch):
+                _refresh_cylinder(mesh, patch)
+            else:
+                patch.vertex_indices = np.unique(mesh.faces[patch.face_indices])
+                patch.area = float(np.sum(mesh.area_faces[patch.face_indices]))
+                patch.boundary_loops = _boundary_loops(mesh, patch.face_indices)
+                nodes = np.asarray(mesh.vertices[patch.vertex_indices], dtype=float)
+                axial = (nodes - patch.apex) @ patch.axis
+                patch.start, patch.end = float(np.min(axial)), float(np.max(axial))
+    return remaining
+
+
+MERGE_NODE_FACTOR = 0.25
+
+
+def _merge_coaxial_cylinders(
+    data: MeshData,
+    cylinders: list[CylindricalPatch],
+    planes: list[PlanarPatch],
+    face_patch_ids: np.ndarray,
+    tolerance: float,
+    normal_tolerance_degrees: float,
+) -> list[CylindricalPatch]:
+    """Merge a cylinder piece into an adjacent piece of the same cylinder.
+
+    The smaller piece joins the larger when they share a node, their radii and
+    axis lines agree within tolerance, and every node of the smaller piece lies
+    on the larger piece's cylinder within a quarter of the tolerance. The
+    larger piece's cylinder is kept exactly: trims tangent to adjacent planes
+    are ill-conditioned, and refitting the union, even with the axis snapped
+    into those planes, measurably broke them. Identifiers stay dense.
+    """
+
+    mesh = data.mesh
+    cylinders = list(cylinders)
+    changed = False
+    merged = True
+    while merged:
+        merged = False
+        nodes = [set(patch.vertex_indices.tolist()) for patch in cylinders]
+        for first in range(len(cylinders)):
+            for second in range(first + 1, len(cylinders)):
+                a, b = cylinders[first], cylinders[second]
+                if nodes[first].isdisjoint(nodes[second]):
+                    continue
+                if abs(a.radius - b.radius) > tolerance or abs(float(a.axis @ b.axis)) < 0.9998:
+                    continue
+                keep, other = (a, b) if a.area >= b.area else (b, a)
+                offset = other.origin - keep.origin
+                if np.linalg.norm(offset - (offset @ keep.axis) * keep.axis) > tolerance:
+                    continue
+                points = np.asarray(mesh.vertices[other.vertex_indices], dtype=float)
+                if np.any(_node_errors(keep, points) > tolerance * MERGE_NODE_FACTOR):
+                    continue
+                keep.face_indices = np.union1d(keep.face_indices, other.face_indices)
+                _refresh_cylinder(mesh, keep)
+                face_patch_ids[keep.face_indices] = keep.patch_id
+                cylinders.remove(other)
+                merged = changed = True
+                break
+            if merged:
+                break
+    if changed:
+        for index, patch in enumerate(cylinders, start=1):
+            patch.patch_id = f"cylinder-{index:03d}"
+            face_patch_ids[patch.face_indices] = patch.patch_id
+    return cylinders
+
+def _release_flat_cylinders(
+    mesh: object,
+    cylinders: list[CylindricalPatch],
+    planar_patches: list[PlanarPatch],
+    face_patch_ids: np.ndarray,
+    tolerance: float,
+) -> list[CylindricalPatch]:
+    """Turn cylinders that are really a flat wall plus fillet slivers into planes.
+
+    The flat part, every face coplanar with the cylinder's largest face, must
+    pass the plane promotion gate and hold nearly all of the area. Every other
+    face must fit, by all three nodes, a different cylinder that shares a node
+    with it; those faces move there. Otherwise the cylinder is kept unchanged.
+    Released walls are appended to ``planar_patches``.
+    """
+
+    normals = np.asarray(mesh.face_normals, dtype=float)
+    areas = np.asarray(mesh.area_faces, dtype=float)
+    released_ids: set[int] = set()
+    received: set[int] = set()
+    for patch in cylinders:
+        indices = np.asarray(patch.face_indices, dtype=np.int64)
+        if len(indices) == 0 or patch.radius < 20 * max(math.sqrt(patch.area), tolerance):
+            continue
+        largest = indices[int(np.argmax(areas[indices]))]
+        alignment = np.clip(normals[indices] @ normals[largest], -1.0, 1.0)
+        coplanar = np.degrees(np.arccos(alignment)) <= PLANE_PROMOTION_NORMAL_DEGREES
+        flat, rest = indices[coplanar], indices[~coplanar]
+        if (
+            float(np.sum(areas[flat])) < 0.95 * patch.area
+            or not _passes_plane_promotion_gate(mesh, flat, tolerance)
+        ):
+            continue
+        destinations: dict[int, CylindricalPatch] = {}
+        for face in rest.tolist():
+            nodes = mesh.faces[face]
+            points = np.asarray(mesh.vertices[nodes], dtype=float)
+            for other in cylinders:
+                if other is patch or id(other) in released_ids:
+                    continue
+                if not np.isin(nodes, other.vertex_indices).any():
+                    continue
+                relative = points - other.origin
+                radial = relative - np.outer(relative @ other.axis, other.axis)
+                if np.all(np.abs(np.linalg.norm(radial, axis=1) - other.radius) <= tolerance):
+                    destinations[face] = other
+                    break
+            else:
+                break
+        if len(destinations) != len(rest):
+            continue
+        for face, other in destinations.items():
+            other.face_indices = np.union1d(other.face_indices, [face])
+            face_patch_ids[face] = other.patch_id
+            received.add(id(other))
+        released_ids.add(id(patch))
+        weights = areas[flat]
+        normal = np.average(normals[flat], axis=0, weights=weights)
+        normal /= max(float(np.linalg.norm(normal)), 1e-12)
+        origin = np.average(
+            np.asarray(mesh.triangles_center, dtype=float)[flat], axis=0, weights=weights,
+        )
+        nodes = np.asarray(mesh.vertices[np.unique(mesh.faces[flat])], dtype=float)
+        rms_error, max_error = _fit_statistics((nodes - origin) @ normal)
+        plane = _promoted_plane(
+            mesh, flat, origin, normal, rms_error, max_error,
+            f"plane-{len(planar_patches) + 1:03d}",
+        )
+        planar_patches.append(plane)
+        face_patch_ids[flat] = plane.patch_id
+    if not released_ids:
+        return cylinders
+    kept = [patch for patch in cylinders if id(patch) not in released_ids]
+    for patch in kept:
+        if id(patch) in received:
+            patch.vertex_indices = np.unique(mesh.faces[patch.face_indices])
+            patch.area = float(np.sum(areas[patch.face_indices]))
+            patch.boundary_loops = _boundary_loops(mesh, patch.face_indices)
+            nodes = np.asarray(mesh.vertices[patch.vertex_indices], dtype=float)
+            axial = (nodes - patch.origin) @ patch.axis
+            patch.start, patch.end = float(np.min(axial)), float(np.max(axial))
+    # Later stages name new cylinders by count, so keep the numbering dense.
+    for index, patch in enumerate(kept, start=1):
+        patch.patch_id = f"cylinder-{index:03d}"
+        face_patch_ids[patch.face_indices] = patch.patch_id
+    return kept
+
+
+def _is_exactly_planar(mesh: object, face_indices: np.ndarray, tolerance: float) -> bool:
+    """Every node of the faces lies within ``tolerance`` of one plane."""
+
+    if len(face_indices) == 0:
+        return False
+    points = np.asarray(mesh.vertices[np.unique(mesh.faces[face_indices])], dtype=float)
+    if len(points) < 3:
+        return False
+    centered = points - points.mean(axis=0)
+    normal = np.linalg.svd(centered, full_matrices=False)[2][-1]
+    return bool(np.max(np.abs(centered @ normal)) <= tolerance)
+
+
+
+def _settle_tangent_sphere_cylinder_ownership(
+    mesh: object,
+    spheres: list[SphericalPatch],
+    cylinders: list[CylindricalPatch],
+    face_patch_ids: np.ndarray,
+    tolerance: float,
+) -> None:
+    """Move triangles across tangent sphere/cylinder junctions to the right support.
+
+    A fillet cylinder and a corner sphere of the same radius, with the axis
+    through the sphere's centre, are tangent along the circle in the plane
+    through the centre normal to the axis. Near that circle each surface also
+    fits the other's triangles within tolerance, so region growing can leave
+    the mesh boundary meandering past it. Triangles on the wrong side of that
+    plane, whose nodes all lie on the other support, change owner, so the mesh
+    boundary matches the exact shared circle.
+    """
+
+    centers = np.asarray(mesh.triangles_center, dtype=float)
+    changed: set[int] = set()
+    for sphere in spheres:
+        for cylinder in cylinders:
+            if abs(sphere.radius - cylinder.radius) > tolerance:
+                continue
+            offset = sphere.center - cylinder.origin
+            if np.linalg.norm(offset - (offset @ cylinder.axis) * cylinder.axis) > tolerance:
+                continue
+            axial = (centers[cylinder.face_indices] - sphere.center) @ cylinder.axis
+            if not len(axial):
+                continue
+            # Unit normal of the junction plane, pointing into the sphere side.
+            # Weight by area: misowned junction triangles are small and can be
+            # most of the count, which would put a plain median on the wrong side.
+            weights = np.asarray(mesh.area_faces[cylinder.face_indices], dtype=float)
+            toward = -cylinder.axis if float(axial @ weights) > 0 else cylinder.axis
+            margin = tolerance * 0.01
+            moves = []
+            for source, target, beyond in ((cylinder, sphere, 1.0), (sphere, cylinder, -1.0)):
+                faces = np.asarray(source.face_indices, dtype=np.int64)
+                side = beyond * ((centers[faces] - sphere.center) @ toward) > margin
+                candidates = faces[side]
+                if not len(candidates):
+                    moves.append(np.empty(0, dtype=np.int64))
+                    continue
+                points = np.asarray(mesh.vertices[mesh.faces[candidates]], dtype=float)
+                if target is sphere:
+                    error = np.abs(np.linalg.norm(points - sphere.center, axis=2) - sphere.radius)
+                else:
+                    relative = points - cylinder.origin
+                    radial = relative - (relative @ cylinder.axis)[..., None] * cylinder.axis
+                    error = np.abs(np.linalg.norm(radial, axis=2) - cylinder.radius)
+                moves.append(candidates[np.all(error <= tolerance, axis=1)])
+            to_sphere, to_cylinder = moves
+            if not len(to_sphere) and not len(to_cylinder):
+                continue
+            cylinder.face_indices = np.union1d(
+                np.setdiff1d(cylinder.face_indices, to_sphere), to_cylinder,
+            )
+            sphere.face_indices = np.union1d(
+                np.setdiff1d(sphere.face_indices, to_cylinder), to_sphere,
+            )
+            face_patch_ids[to_sphere] = sphere.patch_id
+            face_patch_ids[to_cylinder] = cylinder.patch_id
+            changed.update((id(sphere), id(cylinder)))
+    for patch in (*spheres, *cylinders):
+        if id(patch) not in changed:
+            continue
+        patch.vertex_indices = np.unique(mesh.faces[patch.face_indices])
+        patch.area = float(np.sum(mesh.area_faces[patch.face_indices]))
+        patch.boundary_loops = _boundary_loops(mesh, patch.face_indices)
+        if isinstance(patch, CylindricalPatch):
+            axial = (
+                np.asarray(mesh.vertices[patch.vertex_indices], dtype=float) - patch.origin
+            ) @ patch.axis
+            patch.start, patch.end = float(np.min(axial)), float(np.max(axial))
+
+
+def _next_patch_index(face_patch_ids: np.ndarray, kind: str) -> int:
+    """One more than the largest ``kind-NNN`` identifier already assigned."""
+
+    prefix = f"{kind}-"
+    used = [
+        int(identifier[len(prefix):])
+        for identifier in set(face_patch_ids.tolist())
+        if isinstance(identifier, str) and identifier.startswith(prefix)
+        and identifier[len(prefix):].isdigit()
+    ]
+    return max(used, default=0) + 1
+
+
 def _make_analytic_patch(
     mesh: object,
     fit: _AnalyticFit,
@@ -3426,12 +4342,14 @@ def _merge_adjacent_torus_patches(
         owner = np.full(len(mesh.faces), -1, dtype=np.int32)
         for index, patch in enumerate(working):
             owner[patch.face_indices] = index
-        adjacent_pairs: set[tuple[int, int]] = set()
-        for raw_first, raw_second in np.asarray(mesh.face_adjacency, dtype=np.int64):
-            first_owner = int(owner[int(raw_first)])
-            second_owner = int(owner[int(raw_second)])
-            if first_owner >= 0 and second_owner >= 0 and first_owner != second_owner:
-                adjacent_pairs.add(tuple(sorted((first_owner, second_owner))))
+        rows = np.asarray(mesh.face_adjacency, dtype=np.int64).reshape((-1, 2))
+        first_owners, second_owners = owner[rows[:, 0]], owner[rows[:, 1]]
+        touching = (first_owners >= 0) & (second_owners >= 0) & (first_owners != second_owners)
+        adjacent_pairs: set[tuple[int, int]] = set(zip(
+            np.minimum(first_owners, second_owners)[touching].tolist(),
+            np.maximum(first_owners, second_owners)[touching].tolist(),
+            strict=True,
+        ))
         merged = False
         for first_index, second_index in sorted(adjacent_pairs):
             first = working[first_index]
@@ -5067,34 +5985,42 @@ def _build_adjacency(
         for patch_id, loops in patch_loops.items()
         if loops
     }
+    # Bounding boxes of every patch that has loops, in patch order, so each
+    # patch tests all later ones at once with the same comparison as before.
+    bounded = [
+        (index, patch) for index, patch in enumerate(patches)
+        if patch_loops.get(patch.patch_id) and patch.patch_id in patch_bounds
+    ]
+    bounded_order = np.asarray([index for index, _ in bounded], dtype=np.int64)
+    lows = np.asarray(
+        [patch_bounds[patch.patch_id][0] for _, patch in bounded], dtype=float,
+    ).reshape((-1, 3))
+    highs = np.asarray(
+        [patch_bounds[patch.patch_id][1] for _, patch in bounded], dtype=float,
+    ).reshape((-1, 3))
     for first_index, first in enumerate(patches):
         first_bounds = patch_bounds.get(first.patch_id)
         if first_bounds is None:
             continue
-        for second in patches[first_index + 1 :]:
+        later = np.flatnonzero(bounded_order > first_index)
+        apart = np.any(first_bounds[1] + tolerance * 1.5 < lows[later], axis=1) | np.any(
+            highs[later] + tolerance * 1.5 < first_bounds[0], axis=1
+        )
+        for position in later[~apart]:
+            second = bounded[int(position)][1]
             geometric: list[np.ndarray] = []
-            second_loops = patch_loops.get(second.patch_id, [])
-            if not second_loops:
-                continue
+            second_loops = patch_loops[second.patch_id]
             pair = tuple(sorted((first.patch_id, second.patch_id)))
             # A shared triangle-edge chain is exact topology. Proximity-based
             # matching exists for independently tessellated, nonconformal
             # seams and must not replace an already known watertight chain.
             if pair in curves_by_pair:
                 continue
-            second_bounds = patch_bounds[second.patch_id]
-            if np.any(first_bounds[1] + tolerance * 1.5 < second_bounds[0]) or np.any(
-                second_bounds[1] + tolerance * 1.5 < first_bounds[0]
-            ):
-                continue
             for loop in patch_loops[first.patch_id]:
-                distances = np.full(len(loop), math.inf, dtype=float)
+                near = np.zeros(len(loop), dtype=bool)
                 for other in second_loops:
-                    distances = np.minimum(
-                        distances,
-                        _point_to_polyline_distances(loop, other),
-                    )
-                for run in _cyclic_true_runs(distances <= tolerance * 1.5):
+                    near |= _points_near_polyline(loop, other, tolerance * 1.5)
+                for run in _cyclic_true_runs(near):
                     if len(run) >= 2:
                         geometric.append(loop[run])
             if not geometric:
@@ -5132,8 +6058,14 @@ def detect_surface_graph(
     normal_tolerance_degrees: float = 5.0,
     smooth_angle_degrees: float = 30.0,
     minimum_area_ratio: float = 0.0002,
+    abort_fragmented: bool = False,
 ) -> SurfaceGraph:
     """Recognize elementary analytic surfaces and retain all residual patches.
+
+    With ``abort_fragmented``, raise ``DenseFacetingAbort`` as soon as plane
+    detection or the smooth-component split shows fragmented recognition (see
+    ``_is_fragmented``); each later stage only adds surfaces. Completed
+    results are unaffected.
 
     Surface equations are solved against unique mesh nodes. Triangle topology is
     used only to establish connected neighborhoods and estimate orientation; a
@@ -5206,6 +6138,11 @@ def detect_surface_graph(
             coplanar_components, planar_patches = strict_components, strict_planes
         else:
             coplanar_components, planar_patches = local_components, local_planes
+    if abort_fragmented and _is_fragmented(len(mesh.faces), len(planar_patches)):
+        raise DenseFacetingAbort(
+            f"plane detection split the model into {len(planar_patches):,} surfaces of "
+            f"{len(mesh.faces) / len(planar_patches):.1f} triangles on average"
+        )
     face_patch_ids = np.full(len(mesh.faces), "", dtype=object)
     for patch in planar_patches:
         face_patch_ids[patch.face_indices] = patch.patch_id
@@ -5221,6 +6158,14 @@ def detect_surface_graph(
         for face_indices in all_components
         if np.any(available[face_indices])
     ]
+    if abort_fragmented and _is_fragmented(
+        int(np.count_nonzero(available)), len(components) + len(planar_patches),
+    ):
+        # Each smooth component becomes at least one fitted surface.
+        raise DenseFacetingAbort(
+            f"recognition split the model into at least {len(components) + len(planar_patches):,} "
+            "surfaces of a few triangles each"
+        )
     recognized: dict[
         str,
         list[CylindricalPatch | ConicalPatch | SphericalPatch | ToroidalPatch],
@@ -6102,6 +7047,64 @@ def detect_surface_graph(
             patch.patch_id = f"freeform-{index:03d}"
             face_patch_ids[patch.face_indices] = patch.patch_id
 
+    # A filleted part's edge rounds and corner blends meet tangentially, so the
+    # whole blend network can survive as one smooth freeform residual. Peel it
+    # into cylinders, cones, spheres and tori, but only adopt the result when those
+    # primitives claim nearly the entire residual. A partial peel of a genuine
+    # freeform would only replace one fitted surface with unrelated fragments.
+    if freeform_patches:
+        retained_freeforms = []
+        for original in freeform_patches:
+            indices = np.asarray(original.face_indices, dtype=np.int64)
+            if len(indices) < BLEND_NETWORK_MINIMUM_FACES:
+                retained_freeforms.append(original)
+                continue
+            if not _blend_network_probe(data, indices, tolerance, normal_tolerance_degrees):
+                retained_freeforms.append(original)
+                continue
+            detected, residuals = _extract_local_analytic_regions(
+                data, indices, tolerance, normal_tolerance_degrees,
+                # Corner blends can be tiny next to the part. Each region still
+                # needs 12 triangles, and the peel is adopted only at 95% coverage.
+                max(minimum_area * 0.05, original.area * 0.0005),
+                allowed_kinds=BLEND_NETWORK_KINDS,
+                maximum_regions=BLEND_NETWORK_REGIONS,
+            )
+            detected, residuals = _absorb_peel_leftovers(
+                data, detected, residuals, tolerance, normal_tolerance_degrees,
+            )
+            claimed = sum(float(np.sum(mesh.area_faces[component])) for _, component in detected)
+            # Exactly planar leftovers are the flat faces between the blends;
+            # the plane promotion below turns them into planes.
+            claimed += sum(
+                float(np.sum(mesh.area_faces[component]))
+                for component in residuals
+                if _is_exactly_planar(mesh, component, tolerance)
+            )
+            if not detected or claimed < original.area * BLEND_NETWORK_COVERAGE:
+                retained_freeforms.append(original)
+                continue
+            for fit, component in detected:
+                target = base_cylinders if fit.kind == "cylinder" else recognized[fit.kind]
+                patch = _make_analytic_patch(
+                    mesh, fit, component, _next_patch_index(face_patch_ids, fit.kind),
+                )
+                target.append(patch)
+                face_patch_ids[component] = patch.patch_id
+            for component in residuals:
+                if len(component) == 0:
+                    continue
+                retained_freeforms.append(FreeformPatch(
+                    patch_id="pending", face_indices=component,
+                    vertex_indices=np.unique(mesh.faces[component]),
+                    area=float(np.sum(mesh.area_faces[component])),
+                    boundary_loops=_boundary_loops(mesh, component),
+                ))
+        freeform_patches = retained_freeforms
+        for index, patch in enumerate(freeform_patches, start=1):
+            patch.patch_id = f"freeform-{index:03d}"
+            face_patch_ids[patch.face_indices] = patch.patch_id
+
     # Chamfered slots join two cones to tangent planes. Their combined normal
     # field has a constant axial component, but no single apex fits the whole
     # region. Seed smaller cone neighborhoods before promoting residual planes.
@@ -6204,42 +7207,14 @@ def detect_surface_graph(
                 np.tile(normal, (len(indices), 1)),
             )
             if (
-                max_error > max(tolerance * 0.1, 1e-8)
-                or normal_error > 0.25
+                max_error > max(tolerance * PLANE_PROMOTION_NODE_FACTOR, 1e-8)
+                or normal_error > PLANE_PROMOTION_NORMAL_DEGREES
             ):
                 retained_freeforms.append(residual)
                 continue
-            x_direction, y_direction = _plane_basis(normal)
-            loops_3d = _boundary_loops(mesh, indices)
-            loops_2d = [
-                np.column_stack(
-                    (
-                        (loop - origin) @ x_direction,
-                        (loop - origin) @ y_direction,
-                    )
-                )
-                for loop in loops_3d
-            ]
-            polygons = [
-                Polygon(loop).buffer(0)
-                for loop in loops_2d
-                if len(loop) >= 4 and Polygon(loop).area > 0
-            ]
-            polygon = max(polygons, key=lambda item: item.area) if polygons else None
-            plane = PlanarPatch(
-                patch_id=f"plane-{len(planar_patches) + 1:03d}",
-                face_indices=indices,
-                vertex_indices=vertices,
-                origin=origin,
-                normal=normal,
-                x_direction=x_direction,
-                y_direction=y_direction,
-                area=float(np.sum(weights)),
-                boundary_loops=loops_2d,
-                polygon=polygon,
-                boundary_loops_3d=loops_3d,
-                rms_error=rms_error,
-                max_error=max_error,
+            plane = _promoted_plane(
+                mesh, indices, origin, normal, rms_error, max_error,
+                f"plane-{len(planar_patches) + 1:03d}",
             )
             planar_patches.append(plane)
             face_patch_ids[indices] = plane.patch_id
@@ -6712,6 +7687,47 @@ def detect_surface_graph(
             normal_tolerance_degrees,
         )
 
+    # One chamfer cone can end up split between a locally fitting cylinder and
+    # cone pieces on either side. Merge adjacent pieces that one cone covers.
+    if recognized["cone"]:
+        recognized["cone"], base_cylinders = _merge_split_cones(
+            data, recognized["cone"], base_cylinders, face_patch_ids,
+            tolerance, normal_tolerance_degrees,
+        )
+
+    # A flat wall tangent to a fillet can be grown as a cylinder of enormous
+    # radius, because that cylinder also fits the wall, and the fillet's first
+    # sliver triangles, within tolerance. The wall is a plane, and a nearly
+    # flat cylinder tangent to the fillet makes their shared trim
+    # ill-conditioned. Give the slivers back to the fillet and make the wall a
+    # plane under the plane promotion's strict gates.
+    base_cylinders = _release_flat_cylinders(
+        mesh, base_cylinders, planar_patches, face_patch_ids, tolerance,
+    )
+    curved_supports = [
+        *base_cylinders,
+        *(patch for patch in recognized["cone"] if isinstance(patch, ConicalPatch)),
+    ]
+    if extrusion_patches and curved_supports:
+        extrusion_patches = _release_flat_extrusions(
+            mesh, extrusion_patches, curved_supports, planar_patches, face_patch_ids, tolerance,
+        )
+    if len(base_cylinders) > 1:
+        base_cylinders = _merge_coaxial_cylinders(
+            data, base_cylinders, planar_patches, face_patch_ids, tolerance,
+            normal_tolerance_degrees,
+        )
+    if freeform_patches and (base_cylinders or planar_patches):
+        freeform_patches = _absorb_freeform_slivers(
+            mesh, freeform_patches, base_cylinders, planar_patches, face_patch_ids,
+            tolerance, normal_tolerance_degrees,
+        )
+    spheres = [patch for patch in recognized["sphere"] if isinstance(patch, SphericalPatch)]
+    if spheres and base_cylinders:
+        # After every stage that grows or reassigns regions.
+        _settle_tangent_sphere_cylinder_ownership(
+            mesh, spheres, base_cylinders, face_patch_ids, tolerance,
+        )
     graph = SurfaceGraph(
         planar_patches=planar_patches,
         cylindrical_patches=base_cylinders,

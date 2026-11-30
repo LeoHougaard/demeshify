@@ -143,6 +143,7 @@ def export_stl_preview(
     *,
     linear_deflection: float = 0.01,
     angular_deflection: float = 0.04,
+    control_surface_deflection: bool = True,
 ) -> int:
     """Write a complete binary STL from a separate native copy; return triangles.
 
@@ -159,9 +160,12 @@ def export_stl_preview(
     parameters = IMeshTools_Parameters()
     parameters.Deflection, parameters.Angle = linear_deflection, angular_deflection
     parameters.Relative, parameters.InParallel = False, False
-    parameters.ControlSurfaceDeflection = True
+    # Surface deflection control inserts interior nodes; beside a tangent edge
+    # some land nanometres from the edge and form slivers that collapse when
+    # written as float32. Callers may retry without it.
+    parameters.ControlSurfaceDeflection = control_surface_deflection
     parameters.ForceFaceDeflection = True
-    parameters.EnableControlSurfaceDeflectionAllSurfaces = True
+    parameters.EnableControlSurfaceDeflectionAllSurfaces = control_surface_deflection
     mesher = BRepMesh_IncrementalMesh(copied.wrapped, parameters)
     if not mesher.IsDone():
         raise ValueError("Preview tessellation did not complete")
