@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import traceback
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import point_cloud_utils as pcu
@@ -14,11 +19,13 @@ import trimesh
 
 from .jobs import CONVERSION_TIMEOUT_SECONDS
 from .mesh import MeshData, load_mesh, mesh_warnings
+from .mesh_simplify import cluster_simplify
 from .prismatic_recovery import recover_prismatic_solid
 from .schemas import ReconstructionReport, SurfaceBRepReport
 from .scoring import _local_samples, _point_mesh_distances, score_exported_shape
 from .storage import atomic_write_text
 from .surface_brep import (
+    DenseFacetingAbort,
     build_bore_topology_brep,
     build_faceted_brep,
     build_planar_topology_brep,
@@ -74,6 +81,154 @@ def _preserve_analytic_diagnostic(directory: Path) -> None:
             source.replace(directory / diagnostic_name)
 
 
+# Dense regions that fail recognition are retained as one B-rep face per
+# source triangle. OCCT sews, heals, checks and exchanges those superlinearly:
+# above roughly this many facets the analytic attempt ran into its one-hour
+# deadline before recovering a faceted solid anyway. Inputs with fewer
+# triangles than the budget can never reach it.
+FACET_BUDGET = 30_000
+# A model that would exceed the budget is next fitted on simplified copies,
+# coarsest first: dense near-flat strips that defeat recognition at full
+# resolution merge back into recognizable surfaces, and a copy that loses a
+# small feature fails full-resolution verification and yields to a finer one.
+WORKING_MESH_TRIANGLES = (15_000, 60_000)
+# Exit code of an analytic worker that stopped at the facet budget.
+DENSE_FACETING_EXIT_CODE = 3
+
+
+def _reconstruct_on_working_mesh(
+    run_id: str,
+    stl_path: Path,
+    original_name: str,
+    data: MeshData,
+    update: Callable[[str], None],
+    started: float,
+) -> ReconstructionReport | None:
+    """Fit surfaces to simplified copies; accept only a strict pass on the full input.
+
+    Used once a dense model has exceeded the facet budget. Each working mesh
+    only proposes a model: its STEP is verified against the full-resolution
+    input with the unchanged acceptance gates, and anything short of a
+    complete, non-faceted, watertight solid is discarded.
+    """
+
+    if not data.report.watertight:
+        return None
+    for target in WORKING_MESH_TRIANGLES:
+        if target > len(data.mesh.faces) // 2:
+            break
+        for method in ("clustered", "decimated"):
+            update(f"working_mesh_start triangles={len(data.mesh.faces)} "
+                   f"target={target} method={method}")
+            working_mesh = _working_mesh(data, target, method)
+            if working_mesh is None:
+                update("working_mesh_rejected reason=topology")
+                continue
+            report = _reconstruct_on_working_mesh_once(
+                run_id, stl_path, original_name, data, update, started, working_mesh,
+            )
+            if report is not None:
+                return report
+    return None
+
+
+def _working_mesh(data: MeshData, target: int, method: str) -> trimesh.Trimesh | None:
+    """A watertight simplification with the input's bodies and volume, or None."""
+
+    if method == "clustered":
+        # Keeps planar faces flat and sharp edges sharp, which recognition needs.
+        return cluster_simplify(data.mesh, target)
+    try:
+        vertices, faces, _, _ = pcu.decimate_triangle_mesh(
+            np.asarray(data.mesh.vertices, dtype=np.float64),
+            np.asarray(data.mesh.faces, dtype=np.int32),
+            target,
+        )
+        working_mesh = trimesh.Trimesh(vertices, faces, process=True)
+    except (RuntimeError, ValueError, AttributeError):
+        return None
+    source_volume = abs(float(data.mesh.volume))
+    if (
+        not working_mesh.is_watertight
+        or not working_mesh.is_winding_consistent
+        or working_mesh.body_count != data.report.body_count
+        or abs(abs(float(working_mesh.volume)) - source_volume) > source_volume * 0.02
+    ):
+        return None
+    return working_mesh
+
+
+def _reconstruct_on_working_mesh_once(
+    run_id: str,
+    stl_path: Path,
+    original_name: str,
+    data: MeshData,
+    update: Callable[[str], None],
+    started: float,
+    working_mesh: trimesh.Trimesh,
+) -> ReconstructionReport | None:
+    threshold = _acceptance_threshold(data.diagonal)
+    directory = stl_path.parent
+    with tempfile.TemporaryDirectory(dir=directory, prefix="working-mesh-") as temporary:
+        working = Path(temporary)
+        working_stl = working / "input.stl"
+        working_mesh.export(working_stl)
+        try:
+            proposal = _reconstruct_surfaces_direct(
+                run_id, working_stl, original_name, "mm",
+                lambda label: update(f"working_mesh {label}"),
+                working_mesh_attempt=True,
+            )
+            if proposal is None:
+                update("working_mesh_rejected reason=not_a_complete_solid")
+                return None
+            surface = proposal.surface
+            if proposal.status != "complete" or surface is None or not (
+                surface.closed and surface.free_edge_count == 0
+                and not surface.faceted_fallback and not surface.source_mesh_fallback
+            ):
+                update(f"working_mesh_rejected reason=status:{proposal.status}")
+                return None
+            update("working_mesh_verification_start")
+            score = score_exported_shape(data, working, require_solid=True)
+        except Exception:
+            update("working_mesh_rejected reason=error")
+            return None
+        if not passes_geometry_gate(score, threshold):
+            update("working_mesh_rejected reason=full_resolution_verification")
+            return None
+        for name in ("reconstruction.step", "reconstruction.stl", "surface_graph.json"):
+            shutil.copy2(working / name, directory / name)
+        working_data_warnings = set(mesh_warnings(load_mesh(working_stl, original_name, "mm")))
+    warnings = [
+        *mesh_warnings(data),
+        *(warning for warning in proposal.warnings
+          if warning not in working_data_warnings
+          and not warning.startswith("Verification:")),
+        f"Surfaces were fitted to a {len(working_mesh.faces):,}-triangle simplification of "
+        f"the {len(data.mesh.faces):,}-triangle input. Verification compared the STEP "
+        "with the full-resolution input.",
+        *verification_warnings(score, threshold),
+    ]
+    report = ReconstructionReport(
+        id=run_id,
+        status="complete",
+        engine="surface_brep",
+        mesh=data.report,
+        plan=None,
+        surface=surface,
+        score=score,
+        warnings=warnings,
+        elapsed_seconds=time.perf_counter() - started,
+    )
+    atomic_write_text(directory / "report.json", report.model_dump_json(indent=2))
+    update(
+        f"surface_reconstruction_complete surfaces={surface.recognized_surface_count} "
+        "working_mesh=accepted preview=reconstruction.stl"
+    )
+    return report
+
+
 def _reconstruct_surfaces_direct(
     run_id: str,
     stl_path: Path,
@@ -82,8 +237,17 @@ def _reconstruct_surfaces_direct(
     progress_callback: Callable[[str], None] | None = None,
     *,
     browser_recovery: bool = False,
-) -> ReconstructionReport:
-    """Recover, trim, sew, and verify a surface-based OpenCascade solid."""
+    working_mesh_attempt: bool = False,
+) -> ReconstructionReport | None:
+    """Recover, trim, sew, and verify a surface-based OpenCascade solid.
+
+    ``working_mesh_attempt`` marks a simplified proposal for a dense input. It
+    returns None as soon as it cannot produce a complete fitted solid, and never
+    tries a further simplification itself.
+
+    Raises ``DenseFacetingAbort`` when a dense model would exceed the facet
+    budget and its simplified working mesh did not yield a verified solid.
+    """
 
     started = time.perf_counter()
 
@@ -130,7 +294,27 @@ def _reconstruct_surfaces_direct(
         # A failed alternate construction leaves the ordinary fitter available.
         pass
     if result is None:
-        result = build_surface_brep(data, update)
+        budget = (
+            FACET_BUDGET
+            if not browser_recovery and len(data.mesh.faces) > FACET_BUDGET else None
+        )
+        if working_mesh_attempt:
+            # Any retained facet makes a proposal unacceptable; stop at the first.
+            budget = 0
+        try:
+            # Small inputs call the builder exactly as before.
+            options = {"facet_budget": budget} if budget is not None else {}
+            result = build_surface_brep(data, update, **options)
+        except DenseFacetingAbort as exc:
+            update(f"surface_dense_faceting_stopped {exc}")
+            if working_mesh_attempt:
+                return None
+            simplified = _reconstruct_on_working_mesh(
+                run_id, stl_path, original_name, data, update, started,
+            )
+            if simplified is not None:
+                return simplified
+            raise
         if not result.closed and result.graph.cylindrical_patches and result.graph.conical_patches:
             try:
                 from .creased_solid import recover_creased_solid
@@ -143,6 +327,12 @@ def _reconstruct_surfaces_direct(
                         update("surface_partition_verified")
             except Exception:
                 pass
+        if working_mesh_attempt and score is None and not (
+            result.valid and result.closed and result.free_edge_count == 0
+            and not result.faceted_fallback and not result.source_mesh_fallback
+        ):
+            # Only a complete fitted solid is useful as a proposal.
+            return None
         # Retain a supported bore on a closed carrier before scoring open diagnostics.
         if not result.closed and result.graph.freeform_patches and result.graph.cylindrical_patches:
             try:
@@ -417,6 +607,139 @@ def _reconstruct_faceted_only(
     return report
 
 
+def _can_fork_worker() -> bool:
+    """Fork only where it is safe: Linux, a single OS thread, not disabled.
+
+    The API's geometry worker calls this before any native work, while it is
+    still single-threaded. Any process with other threads (native or Python)
+    keeps the original fresh-interpreter worker.
+    """
+
+    if not (
+        sys.platform.startswith("linux")
+        and hasattr(os, "fork")
+        and os.environ.get("STL_TO_STEP_FORK_WORKER", "1") != "0"
+        and threading.active_count() == 1
+    ):
+        return False
+    try:
+        if len(os.listdir("/proc/self/task")) != 1:
+            return False
+    except OSError:
+        return False
+    return _step_writer_is_pristine()
+
+
+def _step_writer_is_pristine() -> bool:
+    """Whether this process has not written a STEP file yet.
+
+    OCCT names each written STEP product "Open CASCADE STEP translator <version>
+    <n>", where n counts STEP writes in the process. A fresh worker starts at
+    one; a forked worker continues its parent's count. Probe the count in a
+    throwaway fork so that the real worker only forks when its STEP files
+    would be byte-identical to a fresh interpreter's.
+    """
+
+    pid = os.fork()
+    if pid == 0:  # pragma: no cover - exercised in the forked probe
+        code = 1
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+            os.dup2(1, 2)
+            import cadquery as cq
+
+            with tempfile.TemporaryDirectory(prefix="step-probe-") as directory:
+                path = Path(directory) / "probe.step"
+                cq.Workplane("XY").box(1, 1, 1).val().exportStep(str(path))
+                if re.search(rb"PRODUCT\('Open CASCADE STEP translator \S+ 1'", path.read_bytes()):
+                    code = 0
+        except BaseException:
+            pass
+        os._exit(code)
+    _, status = os.waitpid(pid, 0)
+    return os.waitstatus_to_exitcode(status) == 0
+
+
+def _read_capture(stream) -> str:
+    stream.flush()
+    stream.seek(0)
+    return stream.read().decode("utf-8", errors="replace")
+
+
+def _run_forked_worker(command: list[str], *, cwd: Path, timeout: float) -> SimpleNamespace:
+    """Run ``python -m app.surface_worker ARGS`` in a forked copy of this process.
+
+    The child is a separate process, so a native crash or deadline still only
+    terminates the worker. Forking skips the 2-3 second re-import of OCP,
+    VTK, trimesh and SciPy that a fresh interpreter needs. The worker module and
+    arguments are identical to the spawned command; only the startup differs.
+    """
+
+    module_index = command.index("-m")
+    arguments = command[module_index + 2:]
+    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        pid = os.fork()
+        if pid == 0:  # pragma: no cover - exercised in the forked child
+            code = 1
+            try:
+                os.dup2(stdout.fileno(), 1)
+                os.dup2(stderr.fileno(), 2)
+                # Write where a fresh interpreter would, even if this process
+                # had replaced ``sys.stdout`` or ``sys.stderr``.
+                sys.stdout = open(1, "w", encoding="utf-8", closefd=False)  # noqa: SIM115
+                sys.stderr = open(  # noqa: SIM115
+                    2, "w", encoding="utf-8", errors="backslashreplace", closefd=False,
+                )
+                os.chdir(cwd)
+                from .surface_worker import main as worker_main
+
+                worker_main(arguments)
+                code = 0
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+            except BaseException:
+                traceback.print_exc()
+            finally:
+                try:
+                    sys.stdout.flush()
+                    sys.stderr.flush()
+                finally:
+                    os._exit(code)
+        deadline = time.monotonic() + timeout
+        delay = 0.001
+        while True:
+            waited, status = os.waitpid(pid, os.WNOHANG)
+            if waited:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                try:
+                    os.kill(pid, 9)
+                except ProcessLookupError:
+                    pass
+                os.waitpid(pid, 0)
+                raise subprocess.TimeoutExpired(
+                    command, timeout, output=_read_capture(stdout), stderr=_read_capture(stderr),
+                )
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, 0.05)
+        return SimpleNamespace(
+            returncode=os.waitstatus_to_exitcode(status),
+            stdout=_read_capture(stdout),
+            stderr=_read_capture(stderr),
+        )
+
+
+def _run_worker(command: list[str], **options) -> object:
+    """Launch the isolated analytic worker; same contract as ``subprocess.run``."""
+
+    if _can_fork_worker():
+        return _run_forked_worker(command, cwd=options["cwd"], timeout=options["timeout"])
+    return subprocess.run(command, **options)
+
+
 def reconstruct_surfaces(
     run_id: str,
     stl_path: Path,
@@ -464,7 +787,7 @@ def reconstruct_surfaces(
     ]
     creation_flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     try:
-        completed = subprocess.run(
+        completed = _run_worker(
             command,
             cwd=Path(__file__).resolve().parents[1],
             capture_output=True,
@@ -487,6 +810,12 @@ def reconstruct_surfaces(
             "the isolated analytic worker terminated unexpectedly "
             f"(exit code {completed.returncode})"
         )
+        if completed.returncode == DENSE_FACETING_EXIT_CODE:
+            reason = (
+                f"the full-resolution model would have kept more than {FACET_BUDGET:,} "
+                "source triangles as individual facets, and fitting a simplified copy "
+                "did not produce a verified CAD solid"
+            )
     for name, output in (
         ("surface-worker.stdout.log", worker_stdout),
         ("surface-worker.stderr.log", worker_stderr),

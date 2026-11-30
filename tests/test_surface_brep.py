@@ -873,7 +873,7 @@ def test_analytic_worker_allows_one_hour_for_all_mesh_sizes(
         return SimpleNamespace(returncode=1, stdout="", stderr="")
 
     fallback = SimpleNamespace(model_dump_json=lambda indent: "{}")
-    monkeypatch.setattr(surface_reconstruction.subprocess, "run", native_worker)
+    monkeypatch.setattr(surface_reconstruction, "_run_worker", native_worker)
     monkeypatch.setattr(
         surface_reconstruction,
         "_reconstruct_faceted_only",
@@ -898,7 +898,7 @@ def test_native_worker_failure_is_reported_as_faceted_best_effort(
             raise subprocess.TimeoutExpired(command, timeout)
         return SimpleNamespace(returncode=3221225477)
 
-    monkeypatch.setattr(surface_reconstruction.subprocess, "run", failing_worker)
+    monkeypatch.setattr(surface_reconstruction, "_run_worker", failing_worker)
 
     report = surface_reconstruction.reconstruct_surfaces(
         "native-failure-test",
@@ -974,7 +974,7 @@ def test_invalid_worker_solid_preserves_diagnostic_then_uses_faceted_carrier(
         )
         return SimpleNamespace(returncode=0)
 
-    monkeypatch.setattr(surface_reconstruction.subprocess, "run", invalid_worker)
+    monkeypatch.setattr(surface_reconstruction, "_run_worker", invalid_worker)
 
     report = reconstruct_surfaces(
         "invalid-worker-test",

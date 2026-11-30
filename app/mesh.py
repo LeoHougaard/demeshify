@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 import trimesh
 
+from .ray_contains import point_containment
 from .schemas import MeshReport
 
 UNIT_SCALE = {
@@ -70,14 +71,18 @@ def closed_shell_topology(mesh: trimesh.Trimesh) -> tuple[list[np.ndarray], list
         mesh.face_adjacency, nodes=np.arange(len(mesh.faces)), min_len=1,
     ))
     parts = [mesh.submesh([indices], append=True, repair=False) for indices in components]
+    # Same answers as ``Trimesh.contains``, with a broad phase for its parallel rays.
+    containment: dict[int, Callable[[np.ndarray], np.ndarray]] = {}
 
     def contains(parent: int, child: int) -> bool:
         # Test every node and triangle interior, including small local details.
         # Chunk the ray queries so large enclosed shells do not allocate a large
         # intermediate intersection array. Shell centroids can lie in a void.
+        if parent not in containment:
+            containment[parent] = point_containment(parts[parent])
         points = np.vstack((parts[child].vertices, parts[child].triangles_center))
         return all(
-            np.all(parts[parent].contains(points[start:start + 512]))
+            np.all(containment[parent](points[start:start + 512]))
             for start in range(0, len(points), 512)
         )
 
