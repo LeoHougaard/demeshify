@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Coarsely tessellated parts and more fillet edge cases now convert to exact
+  CAD surfaces. On the same 83 graded parts exported at about one seventh of
+  the triangles, complete conversions went from 71 to 79, and on the fine
+  export from 77 to 79, with every filleted part complete. See
+  [coarse-mesh-quality](docs/coarse-mesh-quality-2026-11-30.md).
+  - Sphere inliers are scored by their nodes like the other kinds, so coarse
+    corner spheres are recognised; the peel's area floor no longer hides small
+    corner blends; peeled regions absorb and refit their leftover triangles.
+  - Walls grown together with the fillet beside them are split back into a
+    plane and the fillet, split fillet pieces are merged, and small freeform
+    slivers that adjacent surfaces explain are absorbed.
+  - The blend peel caches its fits, which makes filleted parts much faster,
+    and the preview is retried without surface deflection control when
+    tangent edges produce float32 slivers.
 - Filleted and chamfered parts now convert to exact CAD surfaces much more
   often. See [fillet-conversion-quality](docs/fillet-conversion-quality-2026-11-29.md).
   - Blend networks (edge fillets meeting corner spheres, chamfer bands of cones

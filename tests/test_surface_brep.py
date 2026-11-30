@@ -233,6 +233,25 @@ def test_export_retries_degenerate_preview_with_verified_step(tmp_path, monkeypa
     assert exported.is_watertight and exported.volume == pytest.approx(60)
 
 
+def test_export_retries_preview_without_surface_deflection_control(tmp_path, monkeypatch):
+    result = build_surface_brep(_mesh_data(trimesh.creation.box(extents=(5, 4, 3))))
+    preview = surface_brep.export_stl_preview
+    attempts = []
+
+    def reject_controlled_tessellation(shape, destination, **options):
+        attempts.append(options)
+        if options.get("control_surface_deflection", True):
+            raise surface_brep.DegeneratePreviewTriangle("Float32 sliver")
+        return preview(shape, destination, **options)
+
+    monkeypatch.setattr(surface_brep, "export_stl_preview", reject_controlled_tessellation)
+    export_surface_brep(result, tmp_path)
+
+    assert [options["control_surface_deflection"] for options in attempts] == [True, True, False]
+    exported = trimesh.load_mesh(tmp_path / "reconstruction.stl")
+    assert exported.is_watertight and exported.volume == pytest.approx(60)
+
+
 def test_freeform_region_is_one_node_fitted_bspline_not_triangle_faces() -> None:
     size = 6
     x, y = np.meshgrid(np.linspace(0, 5, size), np.linspace(0, 5, size))

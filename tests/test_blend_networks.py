@@ -13,8 +13,8 @@ from app.surface_brep import _SurfaceModel, _tangent_trim_curves, build_surface_
 from app.surface_graph import detect_surface_graph
 
 
-def _mesh(shape: cq.Workplane, path: Path, tolerance: float = 0.02):
-    cq.exporters.export(shape, str(path), tolerance=tolerance, angularTolerance=0.1)
+def _mesh(shape: cq.Workplane, path: Path, tolerance: float = 0.02, angular: float = 0.1):
+    cq.exporters.export(shape, str(path), tolerance=tolerance, angularTolerance=angular)
     return load_mesh(path, path.name)
 
 
@@ -32,6 +32,20 @@ def test_rounded_box_blend_network_splits_into_exact_primitives(tmp_path):
     assert len({len(patch.face_indices) for patch in spheres}) == 1
     for patch in spheres:
         assert patch.radius == pytest.approx(3.0, abs=0.01)
+
+
+def test_coarse_rounded_box_still_splits_into_exact_primitives(tmp_path):
+    # At this angular tolerance a corner sphere has only a few triangles per
+    # quadrant, so their centroids lie well inside the sphere.
+    box = cq.Workplane("XY").box(40, 30, 20).edges().fillet(3)
+    graph = detect_surface_graph(_mesh(box, tmp_path / "coarse.stl", angular=0.3))
+    assert _kinds(graph) == Counter(plane=6, cylinder=12, sphere=8)
+
+
+def test_walls_beside_a_top_fillet_are_planes(tmp_path):
+    plate = cq.Workplane("XY").box(76, 24, 5).faces(">Z").edges().fillet(0.85)
+    graph = detect_surface_graph(_mesh(plate, tmp_path / "plate.stl"))
+    assert _kinds(graph) == Counter(plane=6, cylinder=4)
 
 
 def test_filleted_and_chamfered_plate_recovers_cone_chamfers(tmp_path):

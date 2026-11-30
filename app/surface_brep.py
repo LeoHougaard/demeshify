@@ -6034,14 +6034,28 @@ def export_surface_brep(
         shutil.copy2(source_stl_path, reconstruction_stl)
     elif result.closed and result.valid:
         deflection = max(min(result.sewing_tolerance * 0.5, 0.01), 1e-7)
-        try:
-            export_stl_preview(result.shape, reconstruction_stl, linear_deflection=deflection)
-        except DegeneratePreviewTriangle:
-            if roundtrip is None:
-                raise
-            # STEP round-tripping can regularize trim representations. The retry
-            # must still produce a complete tessellation of the delivered solid.
-            export_stl_preview(roundtrip, reconstruction_stl, linear_deflection=deflection)
+        # STEP round-tripping can regularize trim representations. Without
+        # surface deflection control, and at nearby deflections, the mesher
+        # avoids slivers beside tangent edges that collapse when written as
+        # float32. Every retry must still produce a complete tessellation of
+        # the delivered solid; the first attempt is the established preview.
+        attempts = [(result.shape, deflection, True)]
+        if roundtrip is not None:
+            attempts.append((roundtrip, deflection, True))
+        retry_shape = roundtrip if roundtrip is not None else result.shape
+        attempts.extend(
+            (retry_shape, deflection * factor, False) for factor in (1.0, 0.8, 1.25)
+        )
+        for position, (shape, linear_deflection, controlled) in enumerate(attempts):
+            try:
+                export_stl_preview(
+                    shape, reconstruction_stl, linear_deflection=linear_deflection,
+                    control_surface_deflection=controlled,
+                )
+                break
+            except DegeneratePreviewTriangle:
+                if position == len(attempts) - 1:
+                    raise
     else:
         if not result.shape.exportStl(
             str(reconstruction_stl),
