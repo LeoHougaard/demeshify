@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import traceback
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import point_cloud_utils as pcu
@@ -417,6 +422,139 @@ def _reconstruct_faceted_only(
     return report
 
 
+def _can_fork_worker() -> bool:
+    """Fork only where it is safe: Linux, a single OS thread, not disabled.
+
+    The API's geometry worker calls this before any native work, while it is
+    still single-threaded. Any process with other threads (native or Python)
+    keeps the original fresh-interpreter worker.
+    """
+
+    if not (
+        sys.platform.startswith("linux")
+        and hasattr(os, "fork")
+        and os.environ.get("STL_TO_STEP_FORK_WORKER", "1") != "0"
+        and threading.active_count() == 1
+    ):
+        return False
+    try:
+        if len(os.listdir("/proc/self/task")) != 1:
+            return False
+    except OSError:
+        return False
+    return _step_writer_is_pristine()
+
+
+def _step_writer_is_pristine() -> bool:
+    """Whether this process has not written a STEP file yet.
+
+    OCCT names each written STEP product "Open CASCADE STEP translator <version>
+    <n>", where n counts STEP writes in the process. A fresh worker starts at
+    one; a forked worker continues its parent's count. Probe the count in a
+    throwaway fork so that the real worker only forks when its STEP files
+    would be byte-identical to a fresh interpreter's.
+    """
+
+    pid = os.fork()
+    if pid == 0:  # pragma: no cover - exercised in the forked probe
+        code = 1
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+            os.dup2(1, 2)
+            import cadquery as cq
+
+            with tempfile.TemporaryDirectory(prefix="step-probe-") as directory:
+                path = Path(directory) / "probe.step"
+                cq.Workplane("XY").box(1, 1, 1).val().exportStep(str(path))
+                if re.search(rb"PRODUCT\('Open CASCADE STEP translator \S+ 1'", path.read_bytes()):
+                    code = 0
+        except BaseException:
+            pass
+        os._exit(code)
+    _, status = os.waitpid(pid, 0)
+    return os.waitstatus_to_exitcode(status) == 0
+
+
+def _read_capture(stream) -> str:
+    stream.flush()
+    stream.seek(0)
+    return stream.read().decode("utf-8", errors="replace")
+
+
+def _run_forked_worker(command: list[str], *, cwd: Path, timeout: float) -> SimpleNamespace:
+    """Run ``python -m app.surface_worker ARGS`` in a forked copy of this process.
+
+    The child is a separate process, so a native crash or deadline still only
+    terminates the worker. Forking skips the 2-3 second re-import of OCP,
+    VTK, trimesh and SciPy that a fresh interpreter needs. The worker module and
+    arguments are identical to the spawned command; only the startup differs.
+    """
+
+    module_index = command.index("-m")
+    arguments = command[module_index + 2:]
+    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        pid = os.fork()
+        if pid == 0:  # pragma: no cover - exercised in the forked child
+            code = 1
+            try:
+                os.dup2(stdout.fileno(), 1)
+                os.dup2(stderr.fileno(), 2)
+                # Write where a fresh interpreter would, even if this process
+                # had replaced ``sys.stdout`` or ``sys.stderr``.
+                sys.stdout = open(1, "w", encoding="utf-8", closefd=False)  # noqa: SIM115
+                sys.stderr = open(  # noqa: SIM115
+                    2, "w", encoding="utf-8", errors="backslashreplace", closefd=False,
+                )
+                os.chdir(cwd)
+                from .surface_worker import main as worker_main
+
+                worker_main(arguments)
+                code = 0
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+            except BaseException:
+                traceback.print_exc()
+            finally:
+                try:
+                    sys.stdout.flush()
+                    sys.stderr.flush()
+                finally:
+                    os._exit(code)
+        deadline = time.monotonic() + timeout
+        delay = 0.001
+        while True:
+            waited, status = os.waitpid(pid, os.WNOHANG)
+            if waited:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                try:
+                    os.kill(pid, 9)
+                except ProcessLookupError:
+                    pass
+                os.waitpid(pid, 0)
+                raise subprocess.TimeoutExpired(
+                    command, timeout, output=_read_capture(stdout), stderr=_read_capture(stderr),
+                )
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, 0.05)
+        return SimpleNamespace(
+            returncode=os.waitstatus_to_exitcode(status),
+            stdout=_read_capture(stdout),
+            stderr=_read_capture(stderr),
+        )
+
+
+def _run_worker(command: list[str], **options) -> object:
+    """Launch the isolated analytic worker; same contract as ``subprocess.run``."""
+
+    if _can_fork_worker():
+        return _run_forked_worker(command, cwd=options["cwd"], timeout=options["timeout"])
+    return subprocess.run(command, **options)
+
+
 def reconstruct_surfaces(
     run_id: str,
     stl_path: Path,
@@ -464,7 +602,7 @@ def reconstruct_surfaces(
     ]
     creation_flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     try:
-        completed = subprocess.run(
+        completed = _run_worker(
             command,
             cwd=Path(__file__).resolve().parents[1],
             capture_output=True,

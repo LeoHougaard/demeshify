@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Made conversions faster without changing any output. On a 30-case CadQuery
+  corpus, API conversions went from 348.6 to about 136 seconds in total, with
+  byte-identical STEP files, preview STLs, surface graphs and reports. Small
+  parts went from about 6.5 seconds to 0.2–1 second.
+  - The API server keeps one pre-imported geometry worker ready on Linux and
+    macOS (`STL_TO_STEP_WARM_WORKER=0` disables it). On Linux the isolated
+    analytic worker is forked from that warm process instead of starting a new
+    interpreter, but only while the process is single-threaded and has written
+    no STEP file, because OCCT numbers STEP products per process
+    (`STL_TO_STEP_FORK_WORKER=0` disables it). Workers skip native module
+    teardown on exit.
+  - Cavity detection keeps trimesh's ray-parity `contains` test unchanged and
+    culls candidate triangles in projection along the shared ray direction.
+  - Closed-shell nesting builds one solid classifier per parent, face checks
+    run BRepCheck once instead of twice, and verification reuses the export
+    round trip's parse and validity of an unchanged STEP file.
 - Made dense STEP verification probes spatially deterministic and independent of
   STL vertex/face ordering, so capped local sampling cannot skip entire localized
   bosses or bores merely because of index ordering.

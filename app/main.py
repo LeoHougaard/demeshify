@@ -19,6 +19,7 @@ from .editor import RevisionConflictError
 from .jobs import (
     allow_job,
     edit_in_worker,
+    enable_standby_worker,
     reconstruct_in_worker,
     reset_job_system,
     terminate_job_processes,
@@ -32,6 +33,7 @@ from .storage import ROOT, load_report, run_dir
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
     reset_job_system()
+    enable_standby_worker()
     yield
     tasks = [
         task for task in [*RUN_TASKS, *REQUEST_TASKS] if isinstance(task, asyncio.Task)
