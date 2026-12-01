@@ -4,8 +4,10 @@ import json
 import math
 import shutil
 import tempfile
+import warnings
 from collections import Counter
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -34,6 +36,7 @@ from OCP.BRepOffsetAPI import BRepOffsetAPI_ThruSections
 from OCP.BRepTools import BRepTools, BRepTools_ReShape, BRepTools_WireExplorer
 from OCP.GCE2d import GCE2d_MakeSegment
 from OCP.Geom import (
+    Geom_BSplineSurface,
     Geom_Circle,
     Geom_ConicalSurface,
     Geom_CylindricalSurface,
@@ -85,8 +88,16 @@ from OCP.TColgp import (
     TColgp_Array2OfPnt,
     TColgp_HArray1OfPnt,
 )
-from OCP.TColStd import TColStd_HArray1OfReal
-from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_IN, TopAbs_SHELL, TopAbs_SOLID, TopAbs_WIRE
+from OCP.TColStd import TColStd_Array1OfInteger, TColStd_Array1OfReal, TColStd_HArray1OfReal
+from OCP.TopAbs import (
+    TopAbs_EDGE,
+    TopAbs_FACE,
+    TopAbs_IN,
+    TopAbs_SHELL,
+    TopAbs_SOLID,
+    TopAbs_VERTEX,
+    TopAbs_WIRE,
+)
 from OCP.TopExp import TopExp, TopExp_Explorer
 from OCP.TopLoc import TopLoc_Location
 from OCP.TopoDS import (
@@ -99,7 +110,7 @@ from OCP.TopoDS import (
     TopoDS_Wire,
 )
 from OCP.TopTools import TopTools_HSequenceOfShape
-from scipy.interpolate import RBFInterpolator
+from scipy.interpolate import LSQBivariateSpline, RBFInterpolator
 from scipy.optimize import least_squares
 from scipy.spatial import cKDTree
 from shapely.geometry import LineString
@@ -107,7 +118,11 @@ from shapely.geometry import LineString
 from .mesh import MeshData, closed_shell_topology, containment_parents, shell_depths
 from .scoring import _local_samples, _point_mesh_distances, _step_mesh
 from .step import load_step_shape, offer_inspected_step, unowned_geometry_counts
-from .step_preview import DegeneratePreviewTriangle, export_stl_preview
+from .step_preview import (
+    DegeneratePreviewTriangle,
+    IncompletePreviewTessellation,
+    export_stl_preview,
+)
 from .surface_graph import (
     FRAGMENTED_SURFACE_COUNT,
     FRAGMENTED_TRIANGLES_PER_SURFACE,
@@ -2908,6 +2923,106 @@ def _point_fitted_face(
     return face if _usable_face(face, fit_tolerance) else None
 
 
+# Least-squares height fits can be switched off for a rebuild; the list
+# records whether any face of the current build used one.
+_HEIGHT_FITS_ENABLED: ContextVar[bool] = ContextVar("height_fits_enabled", default=True)
+_HEIGHT_FITS_USED: ContextVar[list[bool] | None] = ContextVar("height_fits_used", default=None)
+HEIGHT_FIT_TOLERANCE_FRACTION = 0.01
+
+
+def _surface_deviations(surface: Geom_Surface, points: np.ndarray) -> list[float]:
+    """Distances from points to a surface, or [] if any projection fails."""
+
+    deviations: list[float] = []
+    projection = GeomAPI_ProjectPointOnSurf(_point(points[0]), surface)
+    for index, point in enumerate(points):
+        if index:
+            projection.Perform(_point(point))
+        if projection.NbPoints() == 0:
+            return []
+        deviations.append(float(projection.LowerDistance()))
+    return deviations
+
+
+def _least_squares_height_surface(
+    coordinates: np.ndarray,
+    heights: np.ndarray,
+    lower: np.ndarray,
+    upper: np.ndarray,
+    center: np.ndarray,
+    basis: np.ndarray,
+    count: int,
+    spans: np.ndarray,
+) -> tuple[Geom_Surface, object] | None:
+    """Fit a cubic height field by least squares; return the B-spline and fit.
+
+    ``count`` interior knots go along the longer span, proportionally fewer
+    along the shorter. Linear coordinates are reproduced exactly by poles at
+    the Greville abscissae, so the 3D surface is the height spline itself.
+    """
+
+    longer = int(np.argmax(spans))
+    counts = [count, count]
+    counts[1 - longer] = max(2, int(round(count * spans[1 - longer] / spans[longer])))
+    # Knots at data quantiles keep every span populated, which keeps the
+    # least-squares system well conditioned where node rows are far apart.
+    interior = []
+    for axis in (0, 1):
+        levels = np.linspace(0, 1, counts[axis] + 2)[1:-1]
+        knots = np.unique(np.quantile(coordinates[:, axis], levels))
+        margin = (upper[axis] - lower[axis]) * 1e-6
+        knots = knots[(knots > lower[axis] + margin) & (knots < upper[axis] - margin)]
+        if len(knots) < 1:
+            return None
+        interior.append(knots)
+    if len(coordinates) < (counts[0] + 4) * (counts[1] + 4):
+        return None
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            # The Fortran routine misreads strided column views; pass copies.
+            spline = LSQBivariateSpline(
+                np.ascontiguousarray(coordinates[:, 0], dtype=float),
+                np.ascontiguousarray(coordinates[:, 1], dtype=float),
+                np.ascontiguousarray(heights, dtype=float),
+                interior[0], interior[1],
+                bbox=[lower[0], upper[0], lower[1], upper[1]], kx=3, ky=3,
+            )
+    except Exception:
+        return None
+    # get_knots returns the full vectors, end knots repeated degree + 1 times.
+    full_u, full_v = (np.asarray(knots, dtype=float) for knots in spline.get_knots())
+    coefficients = np.asarray(spline.get_coeffs(), dtype=float)
+    u_poles, v_poles = len(full_u) - 4, len(full_v) - 4
+    if not np.all(np.isfinite(coefficients)) or len(coefficients) != u_poles * v_poles:
+        return None
+    grid = coefficients.reshape(u_poles, v_poles)
+    greville_u = np.asarray([np.mean(full_u[i + 1:i + 4]) for i in range(u_poles)])
+    greville_v = np.asarray([np.mean(full_v[j + 1:j + 4]) for j in range(v_poles)])
+    poles = TColgp_Array2OfPnt(1, u_poles, 1, v_poles)
+    for i in range(u_poles):
+        for j in range(v_poles):
+            in_plane = greville_u[i] * basis[0] + greville_v[j] * basis[1]
+            poles.SetValue(i + 1, j + 1, _point(center + in_plane + grid[i, j] * basis[2]))
+
+    def knots_and_multiplicities(full: np.ndarray) -> tuple[object, object]:
+        distinct, multiplicity = np.unique(full, return_counts=True)
+        knots = TColStd_Array1OfReal(1, len(distinct))
+        mults = TColStd_Array1OfInteger(1, len(distinct))
+        for index, (value, repeat) in enumerate(zip(distinct, multiplicity, strict=True), start=1):
+            knots.SetValue(index, float(value))
+            mults.SetValue(index, int(repeat))
+        return knots, mults
+
+    try:
+        u_knot_array, u_mults = knots_and_multiplicities(full_u)
+        v_knot_array, v_mults = knots_and_multiplicities(full_v)
+        surface = Geom_BSplineSurface(poles, u_knot_array, v_knot_array, u_mults, v_mults, 3, 3)
+    except Exception:
+        return None
+    return surface, spline
+
+
 def _graph_bspline_face_impl(
     patch: FreeformPatch,
     edges: list[_TrimEdge],
@@ -3003,65 +3118,118 @@ def _graph_bspline_face_impl(
             kernel="thin_plate_spline",
             smoothing=max((tolerance * 1e-4) ** 2, 1e-14),
         )
+        # A thin-plate field through widely spaced node rows (long, thin loft
+        # triangles) can bulge between the rows. A least-squares tensor-product
+        # spline fitted directly to the nodes cannot, and maps exactly onto an
+        # OCCT B-spline surface. Every candidate is validated at triangle
+        # centroids as well as nodes, because a bulge between rows is invisible
+        # at the nodes.
+        centroids = np.asarray(mesh.triangles_center[patch.face_indices], dtype=float)
+        checked_points = np.vstack((validation_points, centroids))
         surface_candidates: list[tuple[float, float, Geom_Surface]] = []
-        for u_count, minimum_v_count in ((36, 14), (52, 22)):
-            v_count = max(
-                minimum_v_count,
-                int(round(u_count * spans[1] / spans[0])),
-            )
-            u_values = np.linspace(lower[0], upper[0], u_count)
-            v_values = np.linspace(lower[1], upper[1], v_count)
-            grid_u, grid_v = np.meshgrid(u_values, v_values, indexing="ij")
-            grid_parameters = np.column_stack((grid_u.ravel(), grid_v.ravel()))
-            grid_heights = height_field(grid_parameters)
-            grid_points = (
-                center
-                + grid_parameters[:, :1] * basis[0]
-                + grid_parameters[:, 1:] * basis[1]
-                + grid_heights[:, None] * basis[2]
-            )
-            array = TColgp_Array2OfPnt(1, u_count, 1, v_count)
-            for u_index in range(u_count):
-                for v_index in range(v_count):
-                    array.SetValue(
-                        u_index + 1,
-                        v_index + 1,
-                        _point(grid_points[u_index * v_count + v_index]),
-                    )
-            fitted = GeomAPI_PointsToBSplineSurface(
-                array,
-                3,
-                8,
-                GeomAbs_C2,
-                max(tolerance * 0.01, 1e-8),
-            )
-            if not fitted.IsDone():
-                continue
-            candidate = fitted.Surface()
-            candidate_deviations: list[float] = []
-            # The point overload preserves the original projection tolerance.
-            projection = GeomAPI_ProjectPointOnSurf(_point(validation_points[0]), candidate)
-            for index, point in enumerate(validation_points):
-                if index:
-                    projection.Perform(_point(point))
-                if projection.NbPoints() == 0:
-                    candidate_deviations = []
-                    break
-                candidate_deviations.append(float(projection.LowerDistance()))
-            if not candidate_deviations:
-                continue
-            percentile = float(np.percentile(candidate_deviations, 95))
-            maximum = max(candidate_deviations)
-            surface_candidates.append((percentile, maximum, candidate))
-        if not surface_candidates:
-            return None
-        percentile, maximum, surface = min(
-            surface_candidates,
-            key=lambda item: (item[0], item[1]),
+        # Projection onto an OCCT surface costs milliseconds per point, so
+        # least-squares candidates are judged by their vertical deviation from
+        # the height spline itself: vectorized, and an upper bound on the true
+        # distance. Thin-plate candidates are screened on a subsample first.
+        screen = checked_points[
+            np.linspace(0, len(checked_points) - 1, min(600, len(checked_points)), dtype=int)
+        ]
+        checked_coordinates = (checked_points - center) @ basis[:2].T
+        checked_coordinates = np.clip(checked_coordinates, lower, upper)
+        checked_heights = (checked_points - center) @ basis[2]
+        # Long, thin tessellation triangles leave wide gaps between node rows.
+        # Points inside each triangle lie within the export tolerance of the
+        # surface too, so they constrain the least-squares fit there.
+        triangle_points = np.asarray(mesh.vertices[mesh.faces[patch.face_indices]], dtype=float)
+        corner_weights = np.asarray([[4, 1, 1], [1, 4, 1], [1, 1, 4]], dtype=float) / 6
+        extra = np.vstack((
+            triangle_points.mean(axis=1),
+            (triangle_points + np.roll(triangle_points, 1, axis=1)).reshape(-1, 3) / 2,
+            np.einsum("kv,fvi->fki", corner_weights, triangle_points).reshape(-1, 3),
+        ))
+        extra_coordinates = (extra - center) @ basis[:2].T
+        inside = np.all(
+            (extra_coordinates >= lower) & (extra_coordinates <= upper), axis=1,
         )
+        dense_coordinates = np.vstack((fit_coordinates, extra_coordinates[inside]))
+        dense_heights = np.r_[fit_heights, (extra[inside] - center) @ basis[2]]
+        least_squares_surfaces: set[int] = set()
+        least_squares_counts = (4, 8, 12, 16, 24) if _HEIGHT_FITS_ENABLED.get() else ()
+        for count in least_squares_counts:
+            fitted_height = _least_squares_height_surface(
+                dense_coordinates, dense_heights, lower, upper, center, basis, count, spans,
+            )
+            if fitted_height is None:
+                continue
+            candidate, spline = fitted_height
+            vertical = np.abs(
+                spline.ev(checked_coordinates[:, 0], checked_coordinates[:, 1]) - checked_heights
+            )
+            if not np.all(np.isfinite(vertical)):
+                continue
+            surface_candidates.append((
+                float(np.percentile(vertical, 95)), float(np.max(vertical)), candidate,
+            ))
+            least_squares_surfaces.add(id(candidate))
+            best_percentile, best_maximum, _ = surface_candidates[-1]
+            if best_percentile <= tolerance and best_maximum <= tolerance * 3:
+                break
+        for field, approximation in ((height_field, max(tolerance * 0.01, 1e-8)),):
+            for u_count, minimum_v_count in ((36, 14), (52, 22)):
+                v_count = max(
+                    minimum_v_count,
+                    int(round(u_count * spans[1] / spans[0])),
+                )
+                u_values = np.linspace(lower[0], upper[0], u_count)
+                v_values = np.linspace(lower[1], upper[1], v_count)
+                grid_u, grid_v = np.meshgrid(u_values, v_values, indexing="ij")
+                grid_parameters = np.column_stack((grid_u.ravel(), grid_v.ravel()))
+                grid_heights = field(grid_parameters)
+                grid_points = (
+                    center
+                    + grid_parameters[:, :1] * basis[0]
+                    + grid_parameters[:, 1:] * basis[1]
+                    + grid_heights[:, None] * basis[2]
+                )
+                array = TColgp_Array2OfPnt(1, u_count, 1, v_count)
+                for u_index in range(u_count):
+                    for v_index in range(v_count):
+                        array.SetValue(
+                            u_index + 1,
+                            v_index + 1,
+                            _point(grid_points[u_index * v_count + v_index]),
+                        )
+                fitted = GeomAPI_PointsToBSplineSurface(
+                    array,
+                    3,
+                    8,
+                    GeomAbs_C2,
+                    approximation,
+                )
+                if not fitted.IsDone():
+                    continue
+                candidate = fitted.Surface()
+                screened = _surface_deviations(candidate, screen)
+                if not screened or max(screened) > tolerance * 3:
+                    continue
+                candidate_deviations = _surface_deviations(candidate, checked_points)
+                if not candidate_deviations:
+                    continue
+                percentile = float(np.percentile(candidate_deviations, 95))
+                maximum = max(candidate_deviations)
+                surface_candidates.append((percentile, maximum, candidate))
+        # Choose among candidates that meet both limits. A candidate with the
+        # best percentile can still bulge somewhere, so ranking first and
+        # checking afterwards could discard a fit that passes.
+        passing = [
+            item for item in surface_candidates
+            if item[0] <= tolerance and item[1] <= tolerance * 3
+        ]
+        if not passing:
+            return None
+        percentile, maximum, surface = min(passing, key=lambda item: (item[1], item[0]))
+        used_least_squares = id(surface) in least_squares_surfaces
     except Exception:
-        return None
-    if percentile > tolerance or maximum > tolerance * 3:
         return None
 
     wires: list[TopoDS_Wire] = []
@@ -3080,6 +3248,11 @@ def _graph_bspline_face_impl(
                     surface,
                 )
                 if not projection.IsDone() or projection.NbPoints() == 0:
+                    return None
+                # A surface that misses its own boundary forces sewing to absorb
+                # the gap into edge tolerances, which fail the geometry gate and
+                # make OCCT meshing crawl. Leave such a patch to the fallback.
+                if projection.LowerDistance() > tolerance * 3:
                     return None
                 u_value, v_value = projection.LowerDistanceParameters()
                 parameters.append((float(u_value), float(v_value)))
@@ -3218,6 +3391,9 @@ def _graph_bspline_face_impl(
     area_ratio = abs(float(cq.Face(face).Area())) / max(patch.area, tolerance**2)
     if not 0.75 <= area_ratio <= 1.25:
         return None
+    used = _HEIGHT_FITS_USED.get()
+    if used is not None and used_least_squares:
+        used.append(True)
     return _orient_face(face, patch, mesh)
 
 
@@ -5119,6 +5295,20 @@ def build_spherical_blend_brep(data: MeshData) -> SurfaceBRepResult | None:
     )
 
 
+def _max_vertex_tolerance(shape: object) -> float:
+    """The largest vertex tolerance in a shape, or 0 for an empty one."""
+
+    wrapped = getattr(shape, "wrapped", shape)
+    if wrapped is None:
+        return 0.0
+    largest = 0.0
+    explorer = TopExp_Explorer(wrapped, TopAbs_VERTEX)
+    while explorer.More():
+        largest = max(largest, float(BRep_Tool.Tolerance_s(TopoDS.Vertex_s(explorer.Current()))))
+        explorer.Next()
+    return largest
+
+
 def build_surface_brep(
     data: MeshData,
     progress_callback: Callable[[str], None] | None = None,
@@ -5139,9 +5329,28 @@ def build_surface_brep(
             data, progress_callback, trimming_tolerance_scale, facet_budget,
         )
     if result is None:
-        result = _build_surface_brep_single(
-            data, progress_callback, trimming_tolerance_scale, facet_budget,
-        )
+        used: list[bool] = []
+        token = _HEIGHT_FITS_USED.set(used)
+        try:
+            result = _build_surface_brep_single(
+                data, progress_callback, trimming_tolerance_scale, facet_budget,
+            )
+        finally:
+            _HEIGHT_FITS_USED.reset(token)
+        # Least-squares height faces that do not sew cleanly leave gaps that
+        # sewing absorbs into huge tolerances: such a solid cannot pass the
+        # geometry gate and makes OCCT meshing crawl. Rebuild without them,
+        # which is exactly the behaviour before those fits existed.
+        if used and _max_vertex_tolerance(result.shape) > (
+            float(data.diagonal) * HEIGHT_FIT_TOLERANCE_FRACTION
+        ):
+            token = _HEIGHT_FITS_ENABLED.set(False)
+            try:
+                result = _build_surface_brep_single(
+                    data, progress_callback, trimming_tolerance_scale, facet_budget,
+                )
+            finally:
+                _HEIGHT_FITS_ENABLED.reset(token)
     if (
         result.closed
         and getattr(getattr(data, "report", None), "cavity_shell_count", 0)
@@ -5643,6 +5852,20 @@ def _build_surface_brep_single(
                 else:
                     add_faceted_or_mark(patch)
                 continue
+            # A height-field fit follows the nodes and triangle interiors; the
+            # plate fill below only interpolates the boundary and a few anchors
+            # and can bow by far more than the tolerance. Prefer the fit.
+            fitted = (
+                _graph_bspline_face(
+                    patch, trim_edges.get(patch.patch_id, []), data.mesh, tolerance,
+                )
+                if _HEIGHT_FITS_ENABLED.get()
+                else None
+            )
+            if fitted is not None:
+                faces.append(fitted)
+                point_fitted_face_count += 1
+                continue
             # Arbitrary intersection-edge mixtures can drive OCCT's plate
             # solver into a native failure. Fit residual charts from their own
             # ordered node boundary; analytic neighbors are reconciled later.
@@ -6037,7 +6260,8 @@ def export_surface_brep(
         # STEP round-tripping can regularize trim representations. Without
         # surface deflection control, and at nearby deflections, the mesher
         # avoids slivers beside tangent edges that collapse when written as
-        # float32. Every retry must still produce a complete tessellation of
+        # float32, and it meshes faces that surface deflection control leaves
+        # empty. Every retry must still produce a complete tessellation of
         # the delivered solid; the first attempt is the established preview.
         attempts = [(result.shape, deflection, True)]
         if roundtrip is not None:
@@ -6053,7 +6277,7 @@ def export_surface_brep(
                     control_surface_deflection=controlled,
                 )
                 break
-            except DegeneratePreviewTriangle:
+            except (DegeneratePreviewTriangle, IncompletePreviewTessellation):
                 if position == len(attempts) - 1:
                     raise
     else:

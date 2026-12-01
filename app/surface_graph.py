@@ -2950,8 +2950,15 @@ def _extract_local_analytic_regions(
     allowed_kinds: tuple[str, ...] = ("cylinder",),
     maximum_regions: int | None = None,
     kind_stages: tuple[tuple[str, ...], ...] | None = None,
+    coverage_goal: tuple[float, float] | None = None,
 ) -> tuple[list[tuple[_AnalyticFit, np.ndarray]], list[np.ndarray]]:
-    """Detect tangent primitives by deterministic local-sample consensus."""
+    """Detect tangent primitives by deterministic local-sample consensus.
+
+    ``coverage_goal`` is (area the caller needs claimed, area it can count
+    without regions). Regions come largest first, so once the claimed area
+    plus that allowance plus the remaining rounds at the latest region's size
+    falls short of the goal, further rounds cannot help and the peel stops.
+    """
 
     mesh = data.mesh
     remaining = set(int(index) for index in face_indices)
@@ -2963,6 +2970,7 @@ def _extract_local_analytic_regions(
         neighbors[second].append(first)
     detected: list[tuple[_AnalyticFit, np.ndarray]] = []
     stages = kind_stages if kind_stages is not None else (allowed_kinds,)
+    claimed_area = 0.0
     sample_fits: dict[tuple[object, ...], _AnalyticFit | None] = {}
     refined_fits: dict[tuple[object, ...], _AnalyticFit | None] = {}
     # Very large filleted parts can contain many distinct cylinders in one
@@ -3175,10 +3183,16 @@ def _extract_local_analytic_regions(
                         best = (area, refined, component)
         if best is None:
             break
-        _, fit, component = best
+        region_area, fit, component = best
         detected.append((fit, component))
         for face_index in component:
             remaining.discard(int(face_index))
+        if coverage_goal is not None:
+            claimed_area += region_area
+            goal, allowance = coverage_goal
+            rounds_left = maximum_regions - len(detected)
+            if claimed_area + allowance + rounds_left * region_area < goal:
+                break
 
     available = np.zeros(len(mesh.faces), dtype=bool)
     if remaining:
@@ -3494,6 +3508,29 @@ BLEND_NETWORK_PROBE_SEEDS = 8
 BLEND_NETWORK_PROBE_FACES = 24
 BLEND_NETWORK_PROBE_HITS = 2
 BLEND_NETWORK_PROBE_CONE_ATTEMPTS = 4
+
+
+def _coplanar_chart_area(mesh: object, face_indices: np.ndarray) -> float:
+    """Area of a region's coplanar charts of two or more triangles.
+
+    An upper bound on what a peel can count as exactly planar leftovers.
+    """
+
+    indices = np.asarray(face_indices, dtype=np.int64)
+    position = np.full(len(mesh.faces), -1, dtype=np.int64)
+    position[indices] = np.arange(len(indices))
+    adjacency = np.asarray(mesh.face_adjacency, dtype=np.int64)
+    angles = np.degrees(np.asarray(mesh.face_adjacency_angles, dtype=float))
+    inside = (position[adjacency[:, 0]] >= 0) & (position[adjacency[:, 1]] >= 0)
+    joined = position[adjacency[inside & (angles <= PLANE_PROMOTION_NORMAL_DEGREES)]]
+    graph = coo_matrix(
+        (np.ones(len(joined)), (joined[:, 0], joined[:, 1])), shape=(len(indices), len(indices)),
+    )
+    count, labels = connected_components(graph, directed=False)
+    sizes = np.bincount(labels, minlength=count)
+    weights = np.asarray(mesh.area_faces[indices], dtype=float)
+    areas = np.bincount(labels, weights=weights, minlength=count)
+    return float(np.sum(areas[sizes >= 2]))
 
 
 def _blend_network_probe(
@@ -3857,6 +3894,287 @@ def _refresh_cylinder(mesh: object, patch: CylindricalPatch) -> None:
 
 
 FREEFORM_SLIVER_FACES = 32
+
+
+FACETED_CREASE_DEGREES = 8.0
+FACETED_AREA_RATIO = 2.0
+
+
+SMOOTH_JOIN_DEGREES = 30.0
+
+
+DISK_CHART_CUTS = 4
+
+
+PLANAR_ISLAND_FACES = 8
+
+
+def _absorb_planar_islands(
+    mesh: object,
+    planes: list[PlanarPatch],
+    freeforms: list[FreeformPatch],
+    face_patch_ids: np.ndarray,
+) -> tuple[list[PlanarPatch], list[FreeformPatch]]:
+    """Fold small flat islands inside a freeform surface back into it.
+
+    A few triangles of a smooth loft can be exactly coplanar and get promoted
+    to a plane, leaving the loft as an annulus that no boundary fill can
+    cover. A planar patch of at most eight triangles whose every boundary edge
+    borders the same freeform region, at a crease shallower than a faceting
+    crease, is part of that region.
+    """
+
+    if not planes or not freeforms:
+        return planes, freeforms
+    owner = {patch.patch_id: patch for patch in freeforms}
+    adjacency = np.asarray(mesh.face_adjacency, dtype=np.int64)
+    angles = np.degrees(np.asarray(mesh.face_adjacency_angles, dtype=float))
+    kept: list[PlanarPatch] = []
+    grown: dict[str, list[np.ndarray]] = {}
+    for plane in planes:
+        faces = np.asarray(plane.face_indices, dtype=np.int64)
+        if len(faces) > PLANAR_ISLAND_FACES:
+            kept.append(plane)
+            continue
+        inside = np.isin(adjacency, faces)
+        crossing = inside[:, 0] ^ inside[:, 1]
+        if not np.any(crossing):
+            kept.append(plane)
+            continue
+        outside = np.where(inside[crossing, 0], adjacency[crossing, 1], adjacency[crossing, 0])
+        neighbours = set(face_patch_ids[outside].tolist())
+        if (
+            len(neighbours) != 1
+            or next(iter(neighbours)) not in owner
+            or float(np.max(angles[crossing])) >= FACETED_CREASE_DEGREES
+        ):
+            kept.append(plane)
+            continue
+        grown.setdefault(next(iter(neighbours)), []).append(faces)
+    if not grown:
+        return planes, freeforms
+    merged: list[FreeformPatch] = []
+    for patch in freeforms:
+        extra = grown.get(patch.patch_id)
+        if not extra:
+            merged.append(patch)
+            continue
+        faces = np.unique(np.concatenate([patch.face_indices, *extra]))
+        face_patch_ids[faces] = patch.patch_id
+        merged.append(FreeformPatch(
+            patch_id=patch.patch_id, face_indices=faces,
+            vertex_indices=np.unique(mesh.faces[faces]),
+            area=float(np.sum(mesh.area_faces[faces])),
+            boundary_loops=_boundary_loops(mesh, faces),
+        ))
+    for index, plane in enumerate(kept, start=1):
+        plane.patch_id = f"plane-{index:03d}"
+        face_patch_ids[plane.face_indices] = plane.patch_id
+    return kept, merged
+
+
+def _disk_charts(mesh: object, face_indices: np.ndarray) -> list[np.ndarray] | None:
+    """Cut a freeform region with several boundary loops into disk-like charts.
+
+    A boundary-filled surface needs one closed boundary, but a loft's side is a
+    tube with two loops, and a region around a planar island is an annulus.
+    For each extra loop, cut along shortest mesh-edge paths from evenly spaced
+    nodes of that loop to the longest loop. Four cuts per loop keep each chart
+    to about a quarter turn. The charts share the cut polylines as edges.
+    Returns None unless every chart ends with exactly one boundary loop.
+    """
+
+    faces = np.asarray(face_indices, dtype=np.int64)
+    triangles = np.asarray(mesh.faces[faces], dtype=np.int64)
+    edges = np.sort(
+        np.vstack((triangles[:, [0, 1]], triangles[:, [1, 2]], triangles[:, [2, 0]])), axis=1,
+    )
+    unique_edges, counts = np.unique(edges, axis=0, return_counts=True)
+    loops = [np.asarray(chain, dtype=np.int64) for chain in _edge_chains(unique_edges[counts == 1])]
+    if len(loops) < 2:
+        return None
+    nodes = np.unique(unique_edges)
+    local = {int(node): index for index, node in enumerate(nodes)}
+    first = np.asarray([local[int(a)] for a in unique_edges[:, 0]])
+    second = np.asarray([local[int(b)] for b in unique_edges[:, 1]])
+    lengths = np.linalg.norm(
+        mesh.vertices[unique_edges[:, 0]] - mesh.vertices[unique_edges[:, 1]], axis=1,
+    )
+    graph = coo_matrix((lengths, (first, second)), shape=(len(nodes), len(nodes))).tocsr()
+    loops.sort(key=len, reverse=True)
+    outer = [local[int(node)] for node in loops[0]]
+    _, predecessors, _ = dijkstra(
+        graph, directed=False, indices=outer, min_only=True, return_predecessors=True,
+    )
+    cut: set[tuple[int, int]] = set()
+    for loop in loops[1:]:
+        picks = loop[np.linspace(0, len(loop), DISK_CHART_CUTS, endpoint=False, dtype=int)]
+        for node in picks:
+            current = local[int(node)]
+            while predecessors[current] >= 0:
+                previous = int(predecessors[current])
+                a, b = int(nodes[current]), int(nodes[previous])
+                cut.add((min(a, b), max(a, b)))
+                current = previous
+    if not cut:
+        return None
+    position = np.full(len(mesh.faces), -1, dtype=np.int64)
+    position[faces] = np.arange(len(faces))
+    adjacency = np.asarray(mesh.face_adjacency, dtype=np.int64)
+    shared = np.sort(np.asarray(mesh.face_adjacency_edges, dtype=np.int64), axis=1)
+    inside = (position[adjacency[:, 0]] >= 0) & (position[adjacency[:, 1]] >= 0)
+    keep = inside & np.asarray([(int(a), int(b)) not in cut for a, b in shared])
+    links = position[adjacency[keep]]
+    component_graph = coo_matrix(
+        (np.ones(len(links)), (links[:, 0], links[:, 1])), shape=(len(faces), len(faces)),
+    )
+    count, labels = connected_components(component_graph, directed=False)
+    if count < 2:
+        return None
+    charts = [faces[labels == label] for label in range(count)]
+    if any(len(_boundary_loops(mesh, chart)) != 1 for chart in charts):
+        return None
+    return charts
+
+
+def _merge_smooth_freeforms(
+    mesh: object,
+    freeforms: list[FreeformPatch],
+    face_patch_ids: np.ndarray,
+) -> list[FreeformPatch]:
+    """Join freeform fragments that meet across smooth edges into one region.
+
+    Carving analytic surfaces and declining to promote lone triangles can
+    leave one smooth freeform surface as many fragments. Fragments that share
+    an edge with a dihedral angle under the smooth-region threshold join.
+    """
+
+    if len(freeforms) < 2:
+        return freeforms
+    owner = np.full(len(mesh.faces), -1, dtype=np.int64)
+    for index, patch in enumerate(freeforms):
+        owner[np.asarray(patch.face_indices, dtype=np.int64)] = index
+    adjacency = np.asarray(mesh.face_adjacency, dtype=np.int64)
+    angles = np.degrees(np.asarray(mesh.face_adjacency_angles, dtype=float))
+    first, second = owner[adjacency[:, 0]], owner[adjacency[:, 1]]
+    joins = (first >= 0) & (second >= 0) & (first != second) & (angles < SMOOTH_JOIN_DEGREES)
+    if not np.any(joins):
+        return freeforms
+    graph = coo_matrix(
+        (np.ones(int(np.count_nonzero(joins))), (first[joins], second[joins])),
+        shape=(len(freeforms), len(freeforms)),
+    )
+    count, labels = connected_components(graph, directed=False)
+    merged: list[FreeformPatch] = []
+    for label in range(count):
+        members = [freeforms[index] for index in np.flatnonzero(labels == label)]
+        if len(members) == 1:
+            merged.append(members[0])
+            continue
+        faces = np.unique(np.concatenate([patch.face_indices for patch in members]))
+        merged.append(FreeformPatch(
+            patch_id="pending", face_indices=faces,
+            vertex_indices=np.unique(mesh.faces[faces]),
+            area=float(np.sum(mesh.area_faces[faces])),
+            boundary_loops=_boundary_loops(mesh, faces),
+        ))
+    for index, patch in enumerate(merged, start=1):
+        patch.patch_id = f"freeform-{index:03d}"
+        face_patch_ids[patch.face_indices] = patch.patch_id
+    return merged
+
+
+def _smoothly_embedded_triangle(mesh: object, face: int) -> bool:
+    """Whether a lone triangle meets a neighbour at less than a sharp crease.
+
+    Any single triangle is exactly planar, so on its own that says nothing.
+    A one-triangle CAD face, such as the corner of a chamfered box, meets its
+    neighbours at sharp creases; a triangle of a smoothly tessellated surface,
+    even near a loft's corner seam, meets at least one at under 30 degrees.
+    Shallow faceted corners, as on chamfered polygon prisms, are recovered by
+    the faceted-region split instead.
+    """
+
+    adjacency = np.asarray(mesh.face_adjacency, dtype=np.int64)
+    touching = np.any(adjacency == face, axis=1)
+    angles = np.degrees(np.asarray(mesh.face_adjacency_angles, dtype=float)[touching])
+    return bool(len(angles)) and float(np.min(angles)) < SMOOTH_JOIN_DEGREES
+
+
+def _split_faceted_regions(
+    mesh: object,
+    regions: list[object],
+    planar_patches: list[PlanarPatch],
+    face_patch_ids: np.ndarray,
+    tolerance: float,
+) -> list[object]:
+    """Split smooth regions that are really several planes into those planes.
+
+    A polygonal prism with chamfered edges has shallow creases between its
+    walls and chamfer strips, so the walls and strips join one smooth region
+    and are fitted as an extrusion or left freeform. A coarsely tessellated
+    curve looks similar, so the split needs all of: every coplanar chart passes
+    the plane promotion gate, every crease between charts is at least 8
+    degrees, and every crease separates charts whose areas differ at least
+    twofold. Tessellation strips of one curve have nearly equal areas.
+    """
+
+    normals = np.asarray(mesh.face_normals, dtype=float)
+    areas = np.asarray(mesh.area_faces, dtype=float)
+    adjacency = np.asarray(mesh.face_adjacency, dtype=np.int64)
+    angles = np.degrees(np.asarray(mesh.face_adjacency_angles, dtype=float))
+    kept: list[object] = []
+    for patch in regions:
+        indices = np.asarray(patch.face_indices, dtype=np.int64)
+        if len(indices) < 4:
+            kept.append(patch)
+            continue
+        position = np.full(len(mesh.faces), -1, dtype=np.int64)
+        position[indices] = np.arange(len(indices))
+        inside = (position[adjacency[:, 0]] >= 0) & (position[adjacency[:, 1]] >= 0)
+        pairs, pair_angles = position[adjacency[inside]], angles[inside]
+        joined = pairs[pair_angles <= PLANE_PROMOTION_NORMAL_DEGREES]
+        graph = coo_matrix(
+            (np.ones(len(joined)), (joined[:, 0], joined[:, 1])),
+            shape=(len(indices), len(indices)),
+        )
+        _, labels = connected_components(graph, directed=False)
+        charts = {label: indices[labels == label] for label in np.unique(labels)}
+        if len(charts) < 2:
+            kept.append(patch)
+            continue
+        chart_area = {label: float(np.sum(areas[faces])) for label, faces in charts.items()}
+        acceptable = all(
+            _passes_plane_promotion_gate(mesh, faces, tolerance) for faces in charts.values()
+        )
+        if acceptable:
+            for (first, second), angle in zip(pairs.tolist(), pair_angles.tolist(), strict=True):
+                a, b = labels[first], labels[second]
+                if a == b:
+                    continue
+                small, large = sorted((chart_area[a], chart_area[b]))
+                if angle < FACETED_CREASE_DEGREES or large < FACETED_AREA_RATIO * small:
+                    acceptable = False
+                    break
+        if not acceptable:
+            kept.append(patch)
+            continue
+        for faces in charts.values():
+            weights = areas[faces]
+            normal = np.average(normals[faces], axis=0, weights=weights)
+            normal /= max(float(np.linalg.norm(normal)), 1e-12)
+            origin = np.average(
+                np.asarray(mesh.triangles_center, dtype=float)[faces], axis=0, weights=weights,
+            )
+            nodes = np.asarray(mesh.vertices[np.unique(mesh.faces[faces])], dtype=float)
+            rms_error, max_error = _fit_statistics((nodes - origin) @ normal)
+            plane = _promoted_plane(
+                mesh, faces, origin, normal, rms_error, max_error,
+                f"plane-{len(planar_patches) + 1:03d}",
+            )
+            planar_patches.append(plane)
+            face_patch_ids[faces] = plane.patch_id
+    return kept
 
 
 def _absorb_freeform_slivers(
@@ -7069,6 +7387,10 @@ def detect_surface_graph(
                 max(minimum_area * 0.05, original.area * 0.0005),
                 allowed_kinds=BLEND_NETWORK_KINDS,
                 maximum_regions=BLEND_NETWORK_REGIONS,
+                coverage_goal=(
+                    original.area * BLEND_NETWORK_COVERAGE,
+                    _coplanar_chart_area(mesh, indices),
+                ),
             )
             detected, residuals = _absorb_peel_leftovers(
                 data, detected, residuals, tolerance, normal_tolerance_degrees,
@@ -7209,6 +7531,7 @@ def detect_surface_graph(
             if (
                 max_error > max(tolerance * PLANE_PROMOTION_NODE_FACTOR, 1e-8)
                 or normal_error > PLANE_PROMOTION_NORMAL_DEGREES
+                or (len(indices) == 1 and _smoothly_embedded_triangle(mesh, int(indices[0])))
             ):
                 retained_freeforms.append(residual)
                 continue
@@ -7694,6 +8017,48 @@ def detect_surface_graph(
             data, recognized["cone"], base_cylinders, face_patch_ids,
             tolerance, normal_tolerance_degrees,
         )
+
+    extrusion_patches = _split_faceted_regions(
+        mesh, extrusion_patches, planar_patches, face_patch_ids, tolerance,
+    )
+    # Analytic fits can also cover a faceted ring: the chamfer vertices of a
+    # regular polygon lie on two concentric circles, and so on one sphere.
+    base_cylinders = _split_faceted_regions(
+        mesh, base_cylinders, planar_patches, face_patch_ids, tolerance,
+    )
+    for kind in ("cone", "sphere", "torus"):
+        recognized[kind] = _split_faceted_regions(
+            mesh, recognized[kind], planar_patches, face_patch_ids, tolerance,
+        )
+    freeform_patches = _split_faceted_regions(
+        mesh, freeform_patches, planar_patches, face_patch_ids, tolerance,
+    )
+    freeform_patches = _merge_smooth_freeforms(mesh, freeform_patches, face_patch_ids)
+    planar_patches, freeform_patches = _absorb_planar_islands(
+        mesh, planar_patches, freeform_patches, face_patch_ids,
+    )
+    charted: list[FreeformPatch] = []
+    for patch in freeform_patches:
+        charts = _disk_charts(mesh, patch.face_indices)
+        if charts is None:
+            charted.append(patch)
+            continue
+        charted.extend(
+            FreeformPatch(
+                patch_id="pending", face_indices=chart,
+                vertex_indices=np.unique(mesh.faces[chart]),
+                area=float(np.sum(mesh.area_faces[chart])),
+                boundary_loops=_boundary_loops(mesh, chart),
+            )
+            for chart in charts
+        )
+    freeform_patches = charted
+    for index, patch in enumerate(freeform_patches, start=1):
+        patch.patch_id = f"freeform-{index:03d}"
+        face_patch_ids[patch.face_indices] = patch.patch_id
+    for index, patch in enumerate(freeform_patches, start=1):
+        patch.patch_id = f"freeform-{index:03d}"
+        face_patch_ids[patch.face_indices] = patch.patch_id
 
     # A flat wall tangent to a fillet can be grown as a cylinder of enormous
     # radius, because that cylinder also fits the wall, and the fillet's first

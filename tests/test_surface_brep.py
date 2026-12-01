@@ -549,7 +549,9 @@ def test_faceted_residual_deforms_boundary_triangles_onto_analytic_trim(
         ),
     )
     monkeypatch.setattr(surface_brep, "detect_surface_graph", lambda data: graph)
+    # Exercise the faceted residual path: neither node fit may succeed.
     monkeypatch.setattr(surface_brep, "_point_fitted_face", lambda *args: None)
+    monkeypatch.setattr(surface_brep, "_graph_bspline_face", lambda *args: None)
 
     result = build_surface_brep(_mesh_data(mesh))
     export_surface_brep(result, tmp_path)

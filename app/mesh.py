@@ -8,6 +8,9 @@ from typing import Any
 
 import numpy as np
 import trimesh
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
+from scipy.spatial import cKDTree
 
 from .ray_contains import point_containment
 from .schemas import MeshReport
@@ -180,6 +183,43 @@ def resolve_boundary_subdivisions(
     return repaired, np.asarray(provenance, dtype=np.int64), len(faces) - len(mesh.faces)
 
 
+ROUNDING_GAP_FRACTION = 1e-9
+
+
+def _close_rounding_gaps(mesh: trimesh.Trimesh) -> trimesh.Trimesh:
+    """Merge vertices that differ only by decimal rounding, if that seals the mesh.
+
+    ASCII STL writers can print one vertex in two ways that parse a unit in the
+    last place apart, which leaves open edges that the exact merge cannot
+    close. Only when the exactly merged mesh is open, vertices closer than a
+    billionth of the part's size are merged, and the result is kept only if no
+    triangle collapses, no edge becomes non-manifold and fewer edges are open.
+    Distinct nearby bodies are never that close.
+    """
+
+    if mesh.is_watertight or not len(mesh.vertices):
+        return mesh
+    size = max(float(np.linalg.norm(mesh.extents)), 1.0)
+    pairs = cKDTree(mesh.vertices).query_pairs(size * ROUNDING_GAP_FRACTION, output_type="ndarray")
+    if not len(pairs):
+        return mesh
+    count = len(mesh.vertices)
+    graph = coo_matrix((np.ones(len(pairs)), (pairs[:, 0], pairs[:, 1])), shape=(count, count))
+    _, labels = connected_components(graph, directed=False)
+    first = np.full(labels.max() + 1, count, dtype=np.int64)
+    np.minimum.at(first, labels, np.arange(count))
+    faces = first[labels][np.asarray(mesh.faces, dtype=np.int64)]
+    if np.any(np.sort(faces, axis=1)[:, 1:] == np.sort(faces, axis=1)[:, :-1]):
+        return mesh
+    candidate = trimesh.Trimesh(vertices=mesh.vertices, faces=faces, process=False)
+    before = np.bincount(mesh.edges_unique_inverse, minlength=len(mesh.edges_unique))
+    after = np.bincount(candidate.edges_unique_inverse, minlength=len(candidate.edges_unique))
+    if np.any(after > 2) or np.count_nonzero(after == 1) >= np.count_nonzero(before == 1):
+        return mesh
+    candidate.remove_unreferenced_vertices()
+    return candidate
+
+
 def load_mesh(path: Path, file_name: str, input_units: str = "mm") -> MeshData:
     if input_units not in UNIT_SCALE:
         raise ValueError(f"Unsupported input unit: {input_units}")
@@ -216,6 +256,7 @@ def load_mesh(path: Path, file_name: str, input_units: str = "mm") -> MeshData:
     remap = np.empty_like(order)
     remap[order] = np.arange(len(order))
     mesh.update_vertices(mask=first_vertices[order], inverse=remap[inverse_vertices.reshape(-1)])
+    mesh = _close_rounding_gaps(mesh)
     scale = UNIT_SCALE[input_units]
     if scale != 1.0:
         mesh.apply_scale(scale)

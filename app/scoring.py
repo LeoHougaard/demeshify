@@ -26,6 +26,7 @@ from .step import (
     triangulation_arrays,
     unowned_geometry_counts,
 )
+from .step_preview import premesh_loose_chord_faces
 
 
 @dataclass(slots=True)
@@ -88,6 +89,7 @@ def _step_mesh(shape: cq.Shape, tolerance: float) -> trimesh.Trimesh:
             return trimesh.Trimesh(vertices=vertices, faces=triangles, process=True)
     # CadQuery's mesh helper uses relative deflection. Verification tolerances
     # are millimetres, so create an absolute-deflection mesh before extracting it.
+    premesh_loose_chord_faces(shape, tolerance, 0.04)
     mesher = BRepMesh_IncrementalMesh(shape.wrapped, tolerance, False, 0.04, False)
     if not mesher.IsDone():
         raise ValueError("The exported STEP could not be tessellated for verification")

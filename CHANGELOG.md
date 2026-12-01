@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- Heavily chamfered parts and awkward lofts convert better. On a 39-part
+  stress corpus (see [stress-shapes](docs/stress-shapes-2026-11-30.md)),
+  chamfered polygon prisms, countersunk plates and several lofts now convert
+  to exact surfaces.
+  - Smooth regions or analytic fits that are really several planes, such as a
+    chamfered polygon prism, are split into those planes.
+  - ASCII STL vertices that differ only by decimal rounding are merged when
+    that seals an otherwise open mesh.
+  - Smooth lofts are no longer shredded into one-triangle planes; freeform
+    fragments merge, small flat islands fold back, and tubes and annuli are cut
+    into single-boundary charts.
+  - Freeform charts are fitted as least-squares height splines sampled inside
+    every triangle, falling back to the previous fits; a build whose new fits
+    leave large sewing gaps is redone without them.
+  - The blend peel stops as soon as the coverage it needs is out of reach, so
+    lofts that look like a cone to the probe no longer run all 64 peel rounds.
+    Detection on a finely tessellated lofted tube went from about 80 seconds
+    to 26.
+  - Preview and verification meshing no longer stalls on curved faces that
+    meet retained facets along mesh chords. Those faces are meshed without
+    surface deflection control first, and a preview that leaves a face empty
+    falls through to the existing retries. A coarse spline sweep that took
+    over 30 minutes now takes 13 seconds.
 - Coarsely tessellated parts and more fillet edge cases now convert to exact
   CAD surfaces. On the same 83 graded parts exported at about one seventh of
   the triangles, complete conversions went from 71 to 79, and on the fine
