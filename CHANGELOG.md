@@ -2,6 +2,94 @@
 
 ## Unreleased
 
+- Heavily chamfered parts and awkward lofts convert better. On a 39-part
+  stress corpus (see [stress-shapes](docs/stress-shapes-2026-11-30.md)),
+  chamfered polygon prisms, countersunk plates and several lofts now convert
+  to exact surfaces.
+  - Smooth regions or analytic fits that are really several planes, such as a
+    chamfered polygon prism, are split into those planes.
+  - ASCII STL vertices that differ only by decimal rounding are merged when
+    that seals an otherwise open mesh.
+  - Smooth lofts are no longer shredded into one-triangle planes; freeform
+    fragments merge, small flat islands fold back, and tubes and annuli are cut
+    into single-boundary charts.
+  - Freeform charts are fitted as least-squares height splines sampled inside
+    every triangle, falling back to the previous fits; a build whose new fits
+    leave large sewing gaps is redone without them.
+  - The blend peel stops as soon as the coverage it needs is out of reach, so
+    lofts that look like a cone to the probe no longer run all 64 peel rounds.
+    Detection on a finely tessellated lofted tube went from about 80 seconds
+    to 26.
+  - Preview and verification meshing no longer stalls on curved faces that
+    meet retained facets along mesh chords. Those faces are meshed without
+    surface deflection control first, and a preview that leaves a face empty
+    falls through to the existing retries. A coarse spline sweep that took
+    over 30 minutes now takes 13 seconds.
+- Coarsely tessellated parts and more fillet edge cases now convert to exact
+  CAD surfaces. On the same 83 graded parts exported at about one seventh of
+  the triangles, complete conversions went from 71 to 79, and on the fine
+  export from 77 to 79, with every filleted part complete. See
+  [coarse-mesh-quality](docs/coarse-mesh-quality-2026-11-30.md).
+  - Sphere inliers are scored by their nodes like the other kinds, so coarse
+    corner spheres are recognised; the peel's area floor no longer hides small
+    corner blends; peeled regions absorb and refit their leftover triangles.
+  - Walls grown together with the fillet beside them are split back into a
+    plane and the fillet, split fillet pieces are merged, and small freeform
+    slivers that adjacent surfaces explain are absorbed.
+  - The blend peel caches its fits, which makes filleted parts much faster,
+    and the preview is retried without surface deflection control when
+    tangent edges produce float32 slivers.
+- Filleted and chamfered parts now convert to exact CAD surfaces much more
+  often. See [fillet-conversion-quality](docs/fillet-conversion-quality-2026-11-29.md).
+  - Blend networks (edge fillets meeting corner spheres, chamfer bands of cones
+    and flat strips) that used to survive as one freeform region are peeled
+    into cylinders, cones, spheres and tori. The peel is adopted only when
+    primitives and exactly planar leftovers cover at least 95% of the region,
+    and a cheap probe skips it on genuine freeform surfaces.
+  - Tangent sphere/cylinder junctions get their exact shared circle as the
+    trim and exact corner vertices, and triangles misowned across the junction
+    move to the right surface. Rounded boxes no longer produce B-spline trims
+    with millimetre tolerances or unmeshable corner faces.
+  - Flat walls misfitted as huge-radius cylinders become planes, and a chamfer
+    cone split between a locally fitting cylinder and cone pieces is merged
+    back into one cone.
+
+- Made very large and dense inputs finish in minutes instead of running into
+  the one-hour analytic deadline. See
+  [dense-model-performance](docs/dense-model-performance-2026-11-29.md).
+  - Above 30,000 triangles, the full-resolution build stops before keeping more
+    than 30,000 source triangles as individual B-rep facets, and detection
+    stops as soon as recognition fragments into thousands of tiny surfaces.
+    OCCT sewing and healing of such shells was superlinear and rarely finished.
+  - The model is then proposed from simplified working meshes (15,000 and then
+    60,000 triangles). The new quadric-placed vertex clustering keeps planar
+    faces flat and sharp edges sharp; edge-collapse decimation is the second
+    choice. A proposal is accepted only as a complete fitted solid that passes
+    the unchanged gates against the full-resolution input. Otherwise the
+    verified simplified faceted recovery runs immediately.
+  - Per-region neighbour lists, smooth components and patch-adjacency matching
+    no longer rescan the whole mesh or every patch pair; their results are
+    identical. Intersection curves above 10,000 poles are no longer used as
+    trims, because projecting onto them stalled for hours.
+  - Inputs with 30,000 triangles or fewer, and the browser build, never use
+    the facet budget or working meshes. On the 30-case regression corpus every
+    STEP, preview, surface graph and report is still byte-identical.
+- Made conversions faster without changing any output. On a 30-case CadQuery
+  corpus, API conversions went from 348.6 to about 136 seconds in total, with
+  byte-identical STEP files, preview STLs, surface graphs and reports. Small
+  parts went from about 6.5 seconds to 0.2–1 second.
+  - The API server keeps one pre-imported geometry worker ready on Linux and
+    macOS (`STL_TO_STEP_WARM_WORKER=0` disables it). On Linux the isolated
+    analytic worker is forked from that warm process instead of starting a new
+    interpreter, but only while the process is single-threaded and has written
+    no STEP file, because OCCT numbers STEP products per process
+    (`STL_TO_STEP_FORK_WORKER=0` disables it). Workers skip native module
+    teardown on exit.
+  - Cavity detection keeps trimesh's ray-parity `contains` test unchanged and
+    culls candidate triangles in projection along the shared ray direction.
+  - Closed-shell nesting builds one solid classifier per parent, face checks
+    run BRepCheck once instead of twice, and verification reuses the export
+    round trip's parse and validity of an unchanged STEP file.
 - Made dense STEP verification probes spatially deterministic and independent of
   STL vertex/face ordering, so capped local sampling cannot skip entire localized
   bosses or bores merely because of index ordering.

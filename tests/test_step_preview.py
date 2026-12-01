@@ -223,3 +223,23 @@ def test_collinear_native_triangle_is_not_a_certified_singular_edge():
 
     with pytest.raises(ValueError, match='degenerate triangle'):
         step_preview._complete_triangles(face)
+
+
+def test_curved_faces_beside_loose_facet_chords_are_premeshed(tmp_path):
+    # A quarter cone: its flat cut faces are triangles of three straight edges,
+    # each sharing a straight generator edge with the conical face.
+    wedge = cq.Solid.makeCone(3, 0, 5, angleDegrees=90)
+    assert step_preview._faces_bounded_by_loose_chords(wedge, 0.01) == []
+
+    generator = next(
+        edge for face in wedge.Faces() if face.geomType() == "CONE"
+        for edge in face.Edges() if edge.geomType() == "LINE"
+    )
+    BRep_Builder().UpdateEdge(generator.wrapped, 0.05)
+    loose = step_preview._faces_bounded_by_loose_chords(wedge, 0.01)
+    assert [face.geomType() for face in loose] == ["CONE"]
+
+    triangles = step_preview.export_stl_preview(wedge, tmp_path / "preview.stl")
+    mesh = read_preview(tmp_path / "preview.stl")
+    assert len(mesh.faces) == triangles
+    assert mesh.is_watertight

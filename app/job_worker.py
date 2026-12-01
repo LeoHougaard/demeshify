@@ -1,15 +1,54 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import sys
+import tempfile
 import time
 import traceback
 from pathlib import Path
 
 
-def main() -> int:
+def _preload() -> None:
+    """Import the geometry stack ahead of a job; failures resurface in ``main``."""
+
+    try:
+        from . import editor, reconstruction, schemas, storage, surface_reconstruction  # noqa: F401
+    except Exception:
+        pass
+
+
+def standby() -> int:
+    """Wait, fully imported, for one job from the API server, then run it.
+
+    The server writes one JSON line naming the request and the job's log
+    files. Start-up output is kept and copied to the job's stderr log.
+    """
+
+    startup_log = tempfile.TemporaryFile()
+    os.dup2(startup_log.fileno(), 2)
+    _preload()
+    line = sys.stdin.readline()
+    if not line.strip():
+        return 0
+    handoff = json.loads(line)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    with open(handoff["stdout"], "ab") as stdout, open(handoff["stderr"], "ab") as stderr:
+        startup_log.seek(0)
+        shutil.copyfileobj(startup_log, stderr)
+        stderr.flush()
+        os.dup2(stdout.fileno(), 1)
+        os.dup2(stderr.fileno(), 2)
+    startup_log.close()
+    return main(handoff["argv"])
+
+
+def main(argv: list[str] | None = None) -> int:
     started = time.perf_counter()
-    request_path = Path(sys.argv[1])
+    arguments = sys.argv[1:] if argv is None else argv
+    request_path = Path(arguments[0])
     try:
         from .editor import apply_plan_edit
         from .reconstruction import reconstruct
@@ -50,5 +89,17 @@ def main() -> int:
         return 1
 
 
+def _exit_without_teardown(code: int) -> None:
+    """Exit once every result file is closed, skipping native module teardown.
+
+    Finalizing OCP, VTK and the other extension modules took about half a
+    second per job and has no observable effect on the written artifacts.
+    """
+
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    _exit_without_teardown(standby() if sys.argv[1:] == ["--standby"] else main())

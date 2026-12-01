@@ -233,6 +233,25 @@ def test_export_retries_degenerate_preview_with_verified_step(tmp_path, monkeypa
     assert exported.is_watertight and exported.volume == pytest.approx(60)
 
 
+def test_export_retries_preview_without_surface_deflection_control(tmp_path, monkeypatch):
+    result = build_surface_brep(_mesh_data(trimesh.creation.box(extents=(5, 4, 3))))
+    preview = surface_brep.export_stl_preview
+    attempts = []
+
+    def reject_controlled_tessellation(shape, destination, **options):
+        attempts.append(options)
+        if options.get("control_surface_deflection", True):
+            raise surface_brep.DegeneratePreviewTriangle("Float32 sliver")
+        return preview(shape, destination, **options)
+
+    monkeypatch.setattr(surface_brep, "export_stl_preview", reject_controlled_tessellation)
+    export_surface_brep(result, tmp_path)
+
+    assert [options["control_surface_deflection"] for options in attempts] == [True, True, False]
+    exported = trimesh.load_mesh(tmp_path / "reconstruction.stl")
+    assert exported.is_watertight and exported.volume == pytest.approx(60)
+
+
 def test_freeform_region_is_one_node_fitted_bspline_not_triangle_faces() -> None:
     size = 6
     x, y = np.meshgrid(np.linspace(0, 5, size), np.linspace(0, 5, size))
@@ -530,7 +549,9 @@ def test_faceted_residual_deforms_boundary_triangles_onto_analytic_trim(
         ),
     )
     monkeypatch.setattr(surface_brep, "detect_surface_graph", lambda data: graph)
+    # Exercise the faceted residual path: neither node fit may succeed.
     monkeypatch.setattr(surface_brep, "_point_fitted_face", lambda *args: None)
+    monkeypatch.setattr(surface_brep, "_graph_bspline_face", lambda *args: None)
 
     result = build_surface_brep(_mesh_data(mesh))
     export_surface_brep(result, tmp_path)
@@ -873,7 +894,7 @@ def test_analytic_worker_allows_one_hour_for_all_mesh_sizes(
         return SimpleNamespace(returncode=1, stdout="", stderr="")
 
     fallback = SimpleNamespace(model_dump_json=lambda indent: "{}")
-    monkeypatch.setattr(surface_reconstruction.subprocess, "run", native_worker)
+    monkeypatch.setattr(surface_reconstruction, "_run_worker", native_worker)
     monkeypatch.setattr(
         surface_reconstruction,
         "_reconstruct_faceted_only",
@@ -898,7 +919,7 @@ def test_native_worker_failure_is_reported_as_faceted_best_effort(
             raise subprocess.TimeoutExpired(command, timeout)
         return SimpleNamespace(returncode=3221225477)
 
-    monkeypatch.setattr(surface_reconstruction.subprocess, "run", failing_worker)
+    monkeypatch.setattr(surface_reconstruction, "_run_worker", failing_worker)
 
     report = surface_reconstruction.reconstruct_surfaces(
         "native-failure-test",
@@ -974,7 +995,7 @@ def test_invalid_worker_solid_preserves_diagnostic_then_uses_faceted_carrier(
         )
         return SimpleNamespace(returncode=0)
 
-    monkeypatch.setattr(surface_reconstruction.subprocess, "run", invalid_worker)
+    monkeypatch.setattr(surface_reconstruction, "_run_worker", invalid_worker)
 
     report = reconstruct_surfaces(
         "invalid-worker-test",

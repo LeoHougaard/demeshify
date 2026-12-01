@@ -15,23 +15,40 @@ from pathlib import Path
 import cadquery as cq
 import numpy as np
 from OCP.BRep import BRep_Tool
-from OCP.BRepAdaptor import BRepAdaptor_Surface
+from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
 from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
 from OCP.BRepMesh import BRepMesh_IncrementalMesh
+from OCP.BRepTools import BRepTools
+from OCP.GeomAbs import GeomAbs_Line, GeomAbs_Plane
 from OCP.gp import gp_Pnt, gp_Vec
 from OCP.IMeshTools import IMeshTools_Parameters
 from OCP.Poly import Poly_Triangle
 from OCP.StlAPI import StlAPI_Writer
-from OCP.TopAbs import TopAbs_EDGE, TopAbs_FORWARD, TopAbs_REVERSED, TopAbs_VERTEX, TopAbs_WIRE
+from OCP.TopAbs import (
+    TopAbs_EDGE,
+    TopAbs_FACE,
+    TopAbs_FORWARD,
+    TopAbs_REVERSED,
+    TopAbs_VERTEX,
+    TopAbs_WIRE,
+)
 from OCP.TopExp import TopExp
 from OCP.TopLoc import TopLoc_Location
-from OCP.TopTools import TopTools_IndexedMapOfShape
+from OCP.TopoDS import TopoDS, TopoDS_Face
+from OCP.TopTools import (
+    TopTools_IndexedDataMapOfShapeListOfShape,
+    TopTools_IndexedMapOfShape,
+)
 
 from .step import triangulation_arrays
 
 
 class DegeneratePreviewTriangle(ValueError):
     """The native tessellation cannot be represented as complete binary STL."""
+
+
+class IncompletePreviewTessellation(ValueError):
+    """The native mesher left a face without triangles."""
 
 
 def _collapsed_uv_edge(face, poly, indices, corners) -> bool:
@@ -100,7 +117,7 @@ def _complete_triangles(shape: cq.Shape) -> int:
         location = TopLoc_Location()
         poly = BRep_Tool.Triangulation_s(face.wrapped, location)
         if poly is None or poly.NbNodes() < 3 or poly.NbTriangles() < 1:
-            raise ValueError("Preview tessellation omitted a face")
+            raise IncompletePreviewTessellation("Preview tessellation omitted a face")
         points, triangles = triangulation_arrays(poly, location)
         with np.errstate(over="ignore", invalid="ignore"):
             encoded = points.astype(np.float32)
@@ -124,7 +141,7 @@ def _complete_triangles(shape: cq.Shape) -> int:
             # independent mesh copy. No positive native area may be discarded.
             triangles = np.delete(triangles, zero, axis=0)
             if not len(triangles):
-                raise ValueError("Preview tessellation omitted a face")
+                raise IncompletePreviewTessellation("Preview tessellation omitted a face")
             poly.ResizeTriangles(len(triangles), False)
             for index, triangle in enumerate(triangles, start=1):
                 poly.SetTriangle(index, Poly_Triangle(*(int(node) + 1 for node in triangle)))
@@ -137,12 +154,86 @@ def _complete_triangles(shape: cq.Shape) -> int:
     return count
 
 
+CHORD_EDGE_TOLERANCE_FACTOR = 2.0
+
+
+def _faces_bounded_by_loose_chords(shape: cq.Shape, deflection: float) -> list[cq.Face]:
+    """Curved faces sharing a loose straight edge with a retained facet.
+
+    A retained facet is a face of three straight edges. Where a curved face
+    meets one, the shared edge is a mesh chord whose tolerance is its sag.
+    Surface deflection control cannot bring triangles at that edge within a
+    deflection smaller than the sag and can refine for hours.
+    """
+
+    limit = deflection * CHORD_EDGE_TOLERANCE_FACTOR
+    owners = TopTools_IndexedDataMapOfShapeListOfShape()
+    TopExp.MapShapesAndAncestors_s(shape.wrapped, TopAbs_EDGE, TopAbs_FACE, owners)
+
+    def is_facet(face: TopoDS_Face) -> bool:
+        edges = TopTools_IndexedMapOfShape()
+        TopExp.MapShapes_s(face, TopAbs_EDGE, edges)
+        return edges.Extent() == 3 and all(
+            BRepAdaptor_Curve(TopoDS.Edge_s(edges.FindKey(index))).GetType() == GeomAbs_Line
+            for index in range(1, 4)
+        )
+
+    found = TopTools_IndexedMapOfShape()
+    for index in range(1, owners.Extent() + 1):
+        edge = TopoDS.Edge_s(owners.FindKey(index))
+        if (BRep_Tool.Tolerance_s(edge) <= limit
+                or BRepAdaptor_Curve(edge).GetType() != GeomAbs_Line):
+            continue
+        neighbours = [TopoDS.Face_s(face) for face in owners.FindFromIndex(index)]
+        if not any(is_facet(face) for face in neighbours):
+            continue
+        for face in neighbours:
+            if BRepAdaptor_Surface(face).GetType() != GeomAbs_Plane:
+                found.Add(face)
+    return [cq.Face(found.FindKey(index)) for index in range(1, found.Extent() + 1)]
+
+
+def _meshed(face: cq.Face) -> bool:
+    triangulation = BRep_Tool.Triangulation_s(face.wrapped, TopLoc_Location())
+    return triangulation is not None and triangulation.NbTriangles() >= 1
+
+
+def premesh_loose_chord_faces(shape: cq.Shape, deflection: float, angle: float) -> None:
+    """Mesh faces bounded by loose chords without surface deflection control.
+
+    A later full meshing pass at the same deflection keeps these faces'
+    triangulations and controls surface deflection everywhere else. A face
+    this pass cannot mesh is meshed alone with control; if that fails too,
+    every triangulation is removed so the full pass starts from scratch.
+    """
+
+    def parameters(controlled: bool) -> IMeshTools_Parameters:
+        result = IMeshTools_Parameters()
+        result.Deflection, result.Angle = deflection, angle
+        result.Relative, result.InParallel = False, False
+        result.ForceFaceDeflection = True
+        result.ControlSurfaceDeflection = controlled
+        result.EnableControlSurfaceDeflectionAllSurfaces = controlled
+        return result
+
+    for face in _faces_bounded_by_loose_chords(shape, deflection):
+        BRepMesh_IncrementalMesh(face.wrapped, parameters(False))
+        if _meshed(face):
+            continue
+        BRepTools.Clean_s(face.wrapped)
+        BRepMesh_IncrementalMesh(face.wrapped, parameters(True))
+        if not _meshed(face):
+            BRepTools.Clean_s(shape.wrapped)
+            return
+
+
 def export_stl_preview(
     shape: cq.Shape,
     destination: Path,
     *,
     linear_deflection: float = 0.01,
     angular_deflection: float = 0.04,
+    control_surface_deflection: bool = True,
 ) -> int:
     """Write a complete binary STL from a separate native copy; return triangles.
 
@@ -159,9 +250,14 @@ def export_stl_preview(
     parameters = IMeshTools_Parameters()
     parameters.Deflection, parameters.Angle = linear_deflection, angular_deflection
     parameters.Relative, parameters.InParallel = False, False
-    parameters.ControlSurfaceDeflection = True
+    # Surface deflection control inserts interior nodes; beside a tangent edge
+    # some land nanometres from the edge and form slivers that collapse when
+    # written as float32. Callers may retry without it.
+    parameters.ControlSurfaceDeflection = control_surface_deflection
     parameters.ForceFaceDeflection = True
-    parameters.EnableControlSurfaceDeflectionAllSurfaces = True
+    parameters.EnableControlSurfaceDeflectionAllSurfaces = control_surface_deflection
+    if control_surface_deflection:
+        premesh_loose_chord_faces(copied, linear_deflection, angular_deflection)
     mesher = BRepMesh_IncrementalMesh(copied.wrapped, parameters)
     if not mesher.IsDone():
         raise ValueError("Preview tessellation did not complete")

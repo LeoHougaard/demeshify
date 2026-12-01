@@ -20,7 +20,13 @@ from OCP.TopoDS import TopoDS
 from .cad import export_plan
 from .mesh import MeshData, surface_samples
 from .schemas import ReconstructionPlan, ScoreReport
-from .step import load_step_shape, triangulation_arrays, unowned_geometry_counts
+from .step import (
+    load_step_shape,
+    shape_is_valid,
+    triangulation_arrays,
+    unowned_geometry_counts,
+)
+from .step_preview import premesh_loose_chord_faces
 
 
 @dataclass(slots=True)
@@ -83,6 +89,7 @@ def _step_mesh(shape: cq.Shape, tolerance: float) -> trimesh.Trimesh:
             return trimesh.Trimesh(vertices=vertices, faces=triangles, process=True)
     # CadQuery's mesh helper uses relative deflection. Verification tolerances
     # are millimetres, so create an absolute-deflection mesh before extracting it.
+    premesh_loose_chord_faces(shape, tolerance, 0.04)
     mesher = BRepMesh_IncrementalMesh(shape.wrapped, tolerance, False, 0.04, False)
     if not mesher.IsDone():
         raise ValueError("The exported STEP could not be tessellated for verification")
@@ -240,7 +247,7 @@ def score_exported_shape(
 
     step_shape = load_step_shape(directory / "reconstruction.step")
     solids = step_shape.Solids()
-    face_count = len(step_shape.Faces()) if step_shape.isValid() else 0
+    face_count = len(step_shape.Faces()) if shape_is_valid(step_shape) else 0
     valid_brep = bool(face_count)
     if len(solids) == 1 and step_shape.wrapped.IsEqual(solids[0].wrapped):
         # The validated root owns every subshape, including any cavity shells.
