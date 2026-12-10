@@ -16,6 +16,7 @@ from app.surface_graph import (
     _extract_local_analytic_regions,
     _fit_component,
     _regularize_plane_relations,
+    _smooth_components,
     _validated_seeded_cylinder_fit,
     detect_surface_graph,
 )
@@ -56,6 +57,18 @@ def test_edge_chains_split_self_touching_cycles_at_repeated_vertices() -> None:
         frozenset((0, 3, 4)),
     }
     assert all(chain[0] == chain[-1] for chain in chains)
+
+
+def test_smooth_components_keep_source_face_order_for_sparse_selections() -> None:
+    mesh = SimpleNamespace(
+        face_adjacency=np.asarray([(5, 4), (3, 0), (0, 2), (2, 4), (5, 6)]),
+        face_normals=np.asarray([(0, 0, 1)] * 6 + [(1, 0, 0)]),
+    )
+    selected = np.asarray([True, True, False, True, True, True, True])
+
+    groups = _smooth_components(mesh, selected, 30.0)
+
+    assert [group.tolist() for group in groups] == [[0, 3], [1], [4, 5], [6]]
 
 
 def test_surface_graph_recognizes_box_planes_and_shared_boundaries() -> None:
