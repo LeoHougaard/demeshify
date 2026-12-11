@@ -96,7 +96,7 @@ def _preserves_curved_supports(graph: SurfaceGraph, faces: list[cq.Face]) -> boo
 
 
 def _chamfered_prism(data: MeshData, get_graph: Callable[[], SurfaceGraph]) -> cq.Shape | None:
-    """Build equal 45-degree rim chamfers on an arbitrarily placed extrusion."""
+    """Build 45-degree chamfers on one or both ends of an extrusion."""
     mesh = data.mesh
     # Broad planar triangles provide a stable cap normal without another
     # surface fit. A wrong proposal must fail the full-wall and cap tests.
@@ -115,9 +115,12 @@ def _chamfered_prism(data: MeshData, get_graph: Callable[[], SurfaceGraph]) -> c
 
     face_heights = heights[mesh.faces]
     bottom, top = face_heights[wall].min(), face_heights[wall].max()
-    width = bottom - lower
-    if width <= tolerance or abs(upper - top - width) > tolerance:
+    depths = (bottom - lower, upper - top)
+    ends = [level for level, depth in zip((lower, upper), depths, strict=True)
+            if depth > tolerance]
+    if not ends or (len(ends) == 2 and abs(depths[0] - depths[1]) > tolerance):
         return None
+    width = max(depths)
     if (np.any(face_heights[cap & (cosine < 0)] > lower + tolerance)
             or np.any(face_heights[cap & (cosine > 0)] < upper - tolerance)
             or np.any(face_heights[bevel & (cosine < 0)] > bottom + tolerance)
@@ -159,12 +162,13 @@ def _chamfered_prism(data: MeshData, get_graph: Callable[[], SurfaceGraph]) -> c
     prism = cq.Solid.extrudeLinear(wires[0], wires[1:], cq.Vector(*((upper - lower) * axis)))
     rims = [
         edge for edge in prism.Edges()
-        if np.ptp([axis @ vertex.Center().toTuple() for vertex in edge.Vertices()]) < tolerance
+        if any(all(abs(axis @ vertex.Center().toTuple() - level) < tolerance
+                   for vertex in edge.Vertices()) for level in ends)
     ]
     shape = prism.chamfer(width, None, rims)
     if not shape.isValid() or len(shape.Solids()) != 1:
         return None
-    # Equal axial depths and approximately diagonal facet normals only propose
+    # Measured axial depths and approximately diagonal facet normals only propose
     # the bevel. Check every bevel node on the bounded bevel faces themselves.
     # A cap could otherwise hide a misplaced rim that lands inside its plane.
     fit_tolerance = max(4 * tolerance, width * 0.002)

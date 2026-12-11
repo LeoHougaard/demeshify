@@ -34,6 +34,7 @@ from OCP.BRepOffsetAPI import BRepOffsetAPI_ThruSections
 from OCP.BRepTools import BRepTools, BRepTools_ReShape, BRepTools_WireExplorer
 from OCP.GCE2d import GCE2d_MakeSegment
 from OCP.Geom import (
+    Geom_BSplineCurve,
     Geom_ConicalSurface,
     Geom_CylindricalSurface,
     Geom_Plane,
@@ -42,6 +43,7 @@ from OCP.Geom import (
     Geom_SurfaceOfLinearExtrusion,
     Geom_SurfaceOfRevolution,
     Geom_ToroidalSurface,
+    Geom_TrimmedCurve,
 )
 from OCP.GeomAbs import GeomAbs_C0, GeomAbs_C2
 from OCP.GeomAPI import (
@@ -263,6 +265,12 @@ def _surface_model(patch: SurfacePatch, mesh: object) -> _SurfaceModel | None:
 
 
 def _project_parameters(points: np.ndarray, curve: object) -> tuple[float, np.ndarray]:
+    # OCCT can return intersection splines with tens of thousands of poles.
+    # Even one projection can stall. Decline the curve so the caller can
+    # try another intersection or use the measured boundary.
+    basis = curve.BasisCurve() if isinstance(curve, Geom_TrimmedCurve) else curve
+    if isinstance(basis, Geom_BSplineCurve) and basis.NbPoles() > 10_000:
+        return math.inf, np.empty(0)
     parameters: list[float] = []
     distances: list[float] = []
     sample_indices = np.linspace(
@@ -5848,14 +5856,22 @@ def export_surface_brep(
         shutil.copy2(source_stl_path, reconstruction_stl)
     elif result.closed and result.valid:
         deflection = max(min(result.sewing_tolerance * 0.5, 0.01), 1e-7)
-        try:
-            export_stl_preview(result.shape, reconstruction_stl, linear_deflection=deflection)
-        except DegeneratePreviewTriangle:
-            if roundtrip is None:
-                raise
-            # STEP round-tripping can regularize trim representations. The retry
-            # must still produce a complete tessellation of the delivered solid.
-            export_stl_preview(roundtrip, reconstruction_stl, linear_deflection=deflection)
+        attempts = [(result.shape, True)]
+        if roundtrip is not None:
+            # STEP exchange can regularize trims. If interior refinement still
+            # creates slivers too small for binary STL, retry without it.
+            # Every attempt must tessellate all faces of the solid.
+            attempts.extend([(roundtrip, True), (roundtrip, False)])
+        for index, (shape, controlled) in enumerate(attempts):
+            try:
+                export_stl_preview(
+                    shape, reconstruction_stl, linear_deflection=deflection,
+                    control_surface_deflection=controlled,
+                )
+                break
+            except DegeneratePreviewTriangle:
+                if index == len(attempts) - 1:
+                    raise
     else:
         if not result.shape.exportStl(
             str(reconstruction_stl),
