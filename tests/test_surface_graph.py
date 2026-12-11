@@ -125,6 +125,19 @@ def test_tangent_bend_distinguishes_a_flat_wall_from_uniform_chords(has_wall: bo
     _assert_complete_partition(graph, len(mesh.faces))
 
 
+def test_subdivided_chamfers_keep_the_same_planes_after_rotation(tmp_path):
+    prism = (cq.Workplane("XY").polygon(8, 40).extrude(15).edges().chamfer(1.5)
+             .val().rotate((0, 0, 0), (1, 2, 3), 33))
+    path = tmp_path / "prism.stl"
+    prism.exportStl(str(path))
+    mesh = load_mesh(path, path.name).mesh.subdivide()
+
+    graph = detect_surface_graph(_mesh_data(mesh))
+
+    assert len(graph.planar_patches) == len(graph.patches) == len(prism.Faces())
+    _assert_complete_partition(graph, len(mesh.faces))
+
+
 def test_coarse_cylinder_facets_compete_as_one_point_fitted_surface() -> None:
     mesh = trimesh.creation.cylinder(radius=3.0, height=8.0, sections=16)
 

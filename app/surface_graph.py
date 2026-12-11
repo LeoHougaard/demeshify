@@ -45,6 +45,7 @@ class PlanarPatch:
     rms_error: float = 0.0
     max_error: float = 0.0
     normal_error_degrees: float = 0.0
+    chamfer_band: bool = False
     kind: Literal["plane"] = field(default="plane", init=False)
 
     def project(self, point: np.ndarray) -> np.ndarray:
@@ -2446,6 +2447,62 @@ def _recovers_dominant_planes(
     return float(supported_area.sum()) > max(gained_area * 0.5, sum(p.area for p in local))
 
 
+def has_alternating_spans(spans: np.ndarray) -> bool:
+    """A repeated wide/narrow pattern around a closed rim indicates bevels.
+
+    Even a perfect circle through the vertices cannot distinguish a regular
+    chamfered polygon from a cylinder. Require two distinct, repeatable widths
+    over the entire loop, independent of winding and starting vertex.
+    """
+    # Require at least three repeats and a mean turn above five degrees.
+    if not 6 <= len(spans) < 72 or len(spans) % 2:
+        return False
+    groups = spans.reshape(-1, 2)
+    low, high = groups.min(axis=0), groups.max(axis=0)
+    return bool(low.min() > 0 and np.all(high <= 1.05 * low) and low.max() > 1.25 * high.min())
+
+
+def _chamfer_bands(
+    labels: np.ndarray, alignments: np.ndarray, smooth_counts: np.ndarray,
+    component_labels: np.ndarray, areas: np.ndarray,
+) -> set[int]:
+    """Identify closed bands of alternating planar walls before curve fitting."""
+    # A band has two creases per panel. Ignore isolated triangles, shallow
+    # changes of normal and branching networks such as tangent blends.
+    pairs = labels[alignments < math.cos(math.radians(5))]
+    if len(pairs) < 6:
+        return set()
+    panel_areas = np.bincount(component_labels, weights=areas)
+    a, b = panel_areas[pairs].T
+    pairs = pairs[np.maximum(a, b) > 1.25 * np.minimum(a, b)]
+    if len(pairs) < 6:
+        return set()
+    # Subdividing a wall can split a crease into several mesh edges. Count
+    # distinct neighboring panels, and require every smooth edge to qualify.
+    eligible = (np.bincount(component_labels) >= 2) & (
+        np.bincount(pairs.ravel(), minlength=len(smooth_counts)) == smooth_counts
+    )
+    neighbors: dict[int, set[int]] = {}
+    for a, b in pairs.tolist():
+        neighbors.setdefault(a, set()).add(b)
+        neighbors.setdefault(b, set()).add(a)
+    bands = set()
+    visited = set()
+    for start in neighbors:
+        if start in visited:
+            continue
+        current, chain = start, []
+        while current not in visited and eligible[current] and len(neighbors[current]) == 2:
+            visited.add(current)
+            first, second = neighbors[current]
+            following = second if chain and first == chain[-1] else first
+            chain.append(current)
+            current = following
+        if chain and current == start and has_alternating_spans(panel_areas[chain]):
+            bands.update(chain)
+    return bands
+
+
 def _detect_planar_patches(
     data: MeshData,
     components: list[np.ndarray],
@@ -2467,10 +2524,14 @@ def _detect_planar_patches(
     alignments = (normals[first, None, :] @ normals[second, :, None]).ravel()
     smooth = alignments >= math.cos(math.radians(continuous_angle_degrees))
     boundary_labels = labels.ravel()
-    smooth_labels = labels[smooth].ravel()
+    smooth_pairs = labels[smooth]
+    smooth_labels = smooth_pairs.ravel()
     boundary_counts = np.bincount(boundary_labels[boundary_labels >= 0], minlength=len(components))
     smooth_counts = np.bincount(smooth_labels[smooth_labels >= 0], minlength=len(components))
     area_faces = np.asarray(mesh.area_faces)
+    bands = _chamfer_bands(
+        smooth_pairs, alignments[smooth], smooth_counts, component_labels, area_faces,
+    )
     mesh_area = float(mesh.area)
     raw: list[tuple[float, np.ndarray, np.ndarray, np.ndarray, float, float]] = []
     for component_index, face_indices in enumerate(components):
@@ -2486,7 +2547,7 @@ def _detect_planar_patches(
         boundary_count = boundary_counts[component_index]
         smooth_fraction = smooth_counts[component_index] / boundary_count if boundary_count else 0.0
         if (
-            smooth_fraction >= 0.4
+            component_index not in bands and smooth_fraction >= 0.4
             and (
                 area < mesh_area * 0.01
                 or (
@@ -2572,6 +2633,7 @@ def _detect_planar_patches(
                 boundary_loops=loops_2d,
                 polygon=polygon,
                 boundary_loops_3d=loops_3d,
+                chamfer_band=component_labels[face_indices[0]] in bands,
                 rms_error=rms_error,
                 max_error=max_error,
             )
@@ -4619,7 +4681,7 @@ def _recover_cylinders_from_planar_strips(
     tiny = {
         patch.patch_id: patch
         for patch in planar_patches
-        if len(patch.face_indices) <= 4
+        if len(patch.face_indices) <= 4 and not patch.chamfer_band
     }
     if len(tiny) < 3:
         return []
@@ -5173,7 +5235,7 @@ def detect_surface_graph(
     )
     cache = getattr(data, "section_cache", None)
     cache_key = (
-        "surface-graph-v62:"
+        "surface-graph-v63:"
         f"{tolerance:.12g}:"
         f"{normal_tolerance_degrees:.8g}:"
         f"{smooth_angle_degrees:.8g}:"

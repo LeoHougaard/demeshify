@@ -10,7 +10,7 @@ import trimesh
 
 from .mesh import MeshData
 from .profiles import _arc_segment, _circle_values, _line_error
-from .surface_graph import _edge_chains
+from .surface_graph import _edge_chains, has_alternating_spans
 
 
 def _ring_axes(mesh: trimesh.Trimesh, tolerance: float) -> Iterator[tuple[np.ndarray, np.ndarray]]:
@@ -54,7 +54,8 @@ def _closed_meridian(
     angles = np.arctan2(local[:, 1], local[:, 0])
     for indices in np.split(np.argsort(labels), np.cumsum(populations)[:-1]):
         ordered = np.sort(angles[indices])
-        if np.diff(np.r_[ordered, ordered[0] + 2 * np.pi]).max() > np.radians(12):
+        gaps = np.diff(np.r_[ordered, ordered[0] + 2 * np.pi])
+        if gaps.max() > np.radians(12) or has_alternating_spans(2 * np.sin(gaps / 2)):
             return None
     stations = np.sort(labels[mesh.faces], axis=1)
     if np.any(stations[:, 0] == stations[:, 2]) or np.any(

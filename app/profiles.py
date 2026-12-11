@@ -39,7 +39,7 @@ from .schemas import (
     SplineSegment,
     TaperedAddFeature,
 )
-from .surface_graph import cylinder_support_patches, detect_surface_graph
+from .surface_graph import cylinder_support_patches, detect_surface_graph, has_alternating_spans
 
 AXES: dict[Axis, tuple[np.ndarray, np.ndarray, np.ndarray, int]] = {
     Axis.X: (
@@ -675,6 +675,18 @@ def _profile_from_ring(points: np.ndarray, tolerance: float) -> tuple[Profile, P
         polygon = max(polygon.geoms, key=lambda item: item.area)
     if polygon.is_empty or polygon.area <= tolerance * tolerance:
         return None
+    # Slicing across the triangulation adds points on panel diagonals. Only
+    # actual corners count when checking for a repeating wall/bevel pattern.
+    rim = np.asarray(polygon.exterior.coords)[:-1]
+    edges = np.roll(rim, -1, axis=0) - rim
+    directions = edges / np.maximum(np.linalg.norm(edges, axis=1)[:, None], 1e-12)
+    turns = np.sum(directions * np.roll(directions, 1, axis=0), axis=1)
+    bends = turns < 1 - 1e-12
+    if np.all(turns[bends] < math.cos(math.radians(5))):
+        corners = rim[bends]
+        spans = np.linalg.norm(np.roll(corners, -1, axis=0) - corners, axis=1)
+        if has_alternating_spans(spans):
+            return PolygonProfile(points=corners.tolist()), polygon
     # A circular stock edge with a small terminal fillet/chamfer is no longer
     # a mathematically perfect circle in a section through that finish. Allow
     # a modest circle-only residual margin so the stock stays an analytic

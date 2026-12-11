@@ -29,8 +29,24 @@ function arcAngle(a, b, center) {
   return Math.atan2(cross(x, y), x[0] * y[0] + x[1] * y[1]);
 }
 
+// The corners of a chamfered regular polygon also lie on a perfect circle.
+// As in the surface fitter, look for two repeating widths around the full rim.
+export function hasAlternatingFlats(loop) {
+  // At least three repeats, with a mean turn above five degrees.
+  if (loop.length < 6 || loop.length % 2 || loop.length >= 72) return false;
+  const low = [Infinity, Infinity], high = [0, 0];
+  for (let i = 0; i < loop.length; i++) {
+    const width = Math.hypot(...delta(loop[i], loop[(i + 1) % loop.length]));
+    const side = i % 2;
+    low[side] = Math.min(low[side], width);
+    high[side] = Math.max(high[side], width);
+    if (high[side] > 1.05 * low[side]) return false;
+  }
+  return Math.min(...low) > 0 && Math.max(...low) > 1.25 * Math.min(...high);
+}
+
 export function circle(loop, epsilon) {
-  if (loop.length < 12) return null;
+  if (loop.length < 12 || hasAlternatingFlats(loop)) return null;
   const fit = circumcircle(loop[0], loop[Math.floor(loop.length / 3)],
     loop[Math.floor(2 * loop.length / 3)], epsilon);
   if (!fit) return null;
@@ -69,6 +85,7 @@ function fitArc(points, start, end, epsilon) {
 
 export function profileSegments(loop, epsilon, maxSegments = 8) {
   if (loop.length > 256) return null;
+  if (hasAlternatingFlats(loop)) return pairs(loop).map(([a, b]) => ({ a, b }));
   let corner = 0, strongestTurn = 0;
   for (let i = 0; i < loop.length; i++) {
     const a = loop[(i + loop.length - 1) % loop.length], b = loop[i], c = loop[(i + 1) % loop.length];

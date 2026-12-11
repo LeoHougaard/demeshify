@@ -624,6 +624,28 @@ def test_microscopic_closed_sewing_gap_is_capped_below_global_tolerance() -> Non
     assert cq.Face(gap_faces[0]).Area() == pytest.approx(5e-7)
 
 
+@pytest.mark.parametrize("bored", [False, True])
+def test_chamfered_flats_survive_step_even_when_a_round_fit_passes_distance(tmp_path, bored):
+    # The wall vertices are co-circular. The rim bevels can also fit cones,
+    # and a through bore makes the whole part look like a turned ring.
+    if bored:
+        source = (cq.Workplane("XY").polygon(24, 20).extrude(10).edges("|Z")
+                  .chamfer(0.4).faces(">Z").workplane().hole(5))
+    else:
+        source = cq.Workplane("XY").polygon(16, 40).extrude(15).edges().chamfer(1.5)
+    path = tmp_path / "input.stl"
+    cq.exporters.export(source, str(path), tolerance=0.02, angularTolerance=0.1)
+
+    report = reconstruct_surfaces("flats", path, path.name, isolate=False)
+    step = cq.importers.importStep(str(tmp_path / "reconstruction.step")).val()
+
+    assert report.status == "complete" and not report.surface.faceted_fallback
+    assert report.score.step_geometry_verified and report.score.local_max_mm < 0.005
+    assert step.isValid() and len(step.Solids()) == 1
+    expected = sorted(face.geomType() for face in source.val().Faces())
+    assert sorted(face.geomType() for face in step.Faces()) == expected
+
+
 def test_chamfered_slot_recovers_conical_ends_and_tangent_planes(tmp_path):
     source = cq.Workplane("XY").slot2D(10, 4).extrude(3).faces(">Z").edges().chamfer(0.5)
     path = tmp_path / "slot.stl"
