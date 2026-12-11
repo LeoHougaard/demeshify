@@ -1,4 +1,4 @@
-import { circle, profileSegments, readStl } from './prism-profile.js';
+import { circle, hasAlternatingFlats, profileSegments, readStl } from './prism-profile.js';
 
 function indexMesh(mesh) {
   const points = [], triangles = [], indices = new Map(), edges = new Map();
@@ -44,6 +44,7 @@ function simplify(loop, epsilon) {
 }
 
 function fitBore(points, epsilon) {
+  if (hasAlternatingFlats(points)) return null;
   const exact = circle(points, epsilon);
   if (exact || points.length < 12) return exact;
   // A staggered tessellation can leave some crossings slightly inside a bore's circle.

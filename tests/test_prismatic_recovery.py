@@ -143,6 +143,20 @@ def test_oblique_chamfered_link_preserves_outer_arcs_and_pin_bores(tmp_path):
     assert abs(output.Volume() - link.Volume()) < 0.001
 
 
+def test_one_sided_chamfer_preserves_the_flat_end_and_filleted_corners(tmp_path):
+    plate = (cq.Workplane("XY").box(50, 40, 10).edges("|Z").fillet(4)
+             .faces(">Z").edges("not %CIRCLE").chamfer(1.5))
+    path = tmp_path / "plate.stl"
+    cq.exporters.export(plate, str(path), tolerance=0.02, angularTolerance=0.1)
+
+    report = recover_prismatic_solid(load_mesh(path, path.name), "plate", tmp_path)
+
+    assert report and report.status == "complete" and report.score.step_geometry_verified
+    output = cq.importers.importStep(str(tmp_path / "reconstruction.step")).val()
+    assert Counter(f.geomType() for f in output.Faces()) == Counter(PLANE=10, CYLINDER=4, CONE=4)
+    assert abs(output.Volume() - plate.val().Volume()) < 0.001
+
+
 def test_near_diagonal_faces_do_not_prove_an_equal_setback(tmp_path):
     _, data = _oblique_chamfered_link(tmp_path, 0.206)
     assert _chamfered_prism(data, lambda: detect_surface_graph(data)) is None

@@ -155,6 +155,27 @@ def test_intersection_parameters_resolve_the_physical_trim(monkeypatch, curve_le
     assert (edge is not None) == usable
 
 
+def test_oversized_trim_splines_are_rejected_before_projection(monkeypatch):
+    from OCP.gp import gp_Pnt
+    from OCP.TColgp import TColgp_Array1OfPnt
+    from OCP.TColStd import TColStd_Array1OfInteger, TColStd_Array1OfReal
+
+    count = 10_001
+    poles = TColgp_Array1OfPnt(1, count)
+    knots = TColStd_Array1OfReal(1, count)
+    multiplicities = TColStd_Array1OfInteger(1, count)
+    for i in range(1, count + 1):
+        poles.SetValue(i, gp_Pnt(i, i % 2, 0))
+        knots.SetValue(i, i)
+        multiplicities.SetValue(i, 2 if i in (1, count) else 1)
+    spline = surface_brep.Geom_BSplineCurve(poles, knots, multiplicities, 1)
+    monkeypatch.setattr(surface_brep, "GeomAPI_ProjectPointOnCurve",
+                        lambda *_: pytest.fail("oversized curve reached the projector"))
+    for curve in (spline, surface_brep.Geom_TrimmedCurve(spline, 10, 40)):
+        error, parameters = surface_brep._project_parameters(np.zeros((3, 3)), curve)
+        assert np.isinf(error) and not parameters.size
+
+
 def test_intersected_fillets_create_ten_analytic_trimmed_faces() -> None:
     source = cq.Workplane("XY").box(20, 16, 8).edges("|Z").fillet(2).val()
     vertices, triangles = source.tessellate(0.1, 0.1)
@@ -213,22 +234,28 @@ def test_export_surface_brep_can_be_called_directly(tmp_path) -> None:
     assert all("surface_function" in surface for surface in graph["surfaces"])
 
 
-def test_export_retries_degenerate_preview_with_verified_step(tmp_path, monkeypatch):
+@pytest.mark.parametrize("needs_uncontrolled_retry", [False, True])
+def test_export_retries_degenerate_preview_with_verified_step(
+    tmp_path, monkeypatch, needs_uncontrolled_retry,
+):
     result = build_surface_brep(_mesh_data(trimesh.creation.box(extents=(5, 4, 3))))
     preview = surface_brep.export_stl_preview
     attempts = []
 
     def reject_original_tessellation(shape, destination, **options):
         attempts.append(shape)
-        if shape is result.shape:
+        if shape is result.shape or (
+            needs_uncontrolled_retry and options.get("control_surface_deflection", True)
+        ):
             raise surface_brep.DegeneratePreviewTriangle("Degenerate native triangle")
         return preview(shape, destination, **options)
 
     monkeypatch.setattr(surface_brep, "export_stl_preview", reject_original_tessellation)
     export_surface_brep(result, tmp_path)
 
-    assert len(attempts) == 2
+    assert len(attempts) == (3 if needs_uncontrolled_retry else 2)
     assert attempts[0] is result.shape and attempts[1].isValid()
+    assert attempts[-1] is attempts[1]
     exported = trimesh.load_mesh(tmp_path / "reconstruction.stl")
     assert exported.is_watertight and exported.volume == pytest.approx(60)
 
@@ -622,6 +649,28 @@ def test_microscopic_closed_sewing_gap_is_capped_below_global_tolerance() -> Non
 
     assert len(gap_faces) == 1
     assert cq.Face(gap_faces[0]).Area() == pytest.approx(5e-7)
+
+
+@pytest.mark.parametrize("bored", [False, True])
+def test_chamfered_flats_survive_step_even_when_a_round_fit_passes_distance(tmp_path, bored):
+    # The wall vertices are co-circular. The rim bevels can also fit cones,
+    # and a through bore makes the whole part look like a turned ring.
+    if bored:
+        source = (cq.Workplane("XY").polygon(24, 20).extrude(10).edges("|Z")
+                  .chamfer(0.4).faces(">Z").workplane().hole(5))
+    else:
+        source = cq.Workplane("XY").polygon(16, 40).extrude(15).edges().chamfer(1.5)
+    path = tmp_path / "input.stl"
+    cq.exporters.export(source, str(path), tolerance=0.02, angularTolerance=0.1)
+
+    report = reconstruct_surfaces("flats", path, path.name, isolate=False)
+    step = cq.importers.importStep(str(tmp_path / "reconstruction.step")).val()
+
+    assert report.status == "complete" and not report.surface.faceted_fallback
+    assert report.score.step_geometry_verified and report.score.local_max_mm < 0.005
+    assert step.isValid() and len(step.Solids()) == 1
+    expected = sorted(face.geomType() for face in source.val().Faces())
+    assert sorted(face.geomType() for face in step.Faces()) == expected
 
 
 def test_chamfered_slot_recovers_conical_ends_and_tangent_planes(tmp_path):
